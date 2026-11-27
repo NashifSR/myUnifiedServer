@@ -1,107 +1,150 @@
+
 const express = require("express");
-
 const SSLCommerzPayment = require("sslcommerz-lts");
-
 const { ObjectId } = require("mongodb");
 
-const createPaymentRouter = (paymentsCollection, assetsCollection) => {
+const createPaymentRouter = (
+  paymentsCollection,
+  assetsCollection,
+  authenticate
+) => {
+  if (typeof authenticate !== "function") {
+    throw new Error(
+      "Payment router requires Firebase authentication middleware."
+    );
+  }
+
   const router = express.Router();
 
-  // ============================================================
-  // SSLCommerz callbacks use application/x-www-form-urlencoded
-  // ============================================================
-
-  router.use(
-    express.urlencoded({
-      extended: true,
-    }),
-  );
+  router.use(express.urlencoded({ extended: true }));
 
   // ============================================================
-  // SSLCommerz Configuration
+  // CONFIGURATION
   // ============================================================
 
   const store_id = process.env.SSL_STORE_ID?.trim();
-
   const store_passwd = process.env.SSL_STORE_PASSWORD?.trim();
 
-  // false = sandbox
-  // true = live
+  const is_live = process.env.SSL_IS_LIVE === "true";
 
-  const is_live = false;
+  const FRONTEND_URL = (
+    process.env.FRONTEND_URL || "http://localhost:3000"
+  ).replace(/\/+$/, "");
 
-  // ============================================================
-  // URLs
-  // ============================================================
-
-  const FRONTEND_URL =
-    process.env.FRONTEND_URL?.replace(/\/$/, "") || "http://localhost:3000";
-
-  const BACKEND_URL =
-    process.env.BACKEND_URL?.replace(/\/$/, "") || "http://localhost:5000";
-
-  // ============================================================
-  // Configuration Log
-  // ============================================================
+  const BACKEND_URL = (
+    process.env.BACKEND_URL || "http://localhost:5000"
+  ).replace(/\/+$/, "");
 
   console.log("\n========================================");
-
-  console.log("🔐 SSLCommerz Configuration");
-
+  console.log("SSLCommerz Configuration");
   console.log("========================================");
-
-  console.log("🏪 Store ID:", store_id || "MISSING");
-
-  console.log("🔑 Password configured:", !!store_passwd);
-
-  console.log("🌐 Environment:", is_live ? "LIVE" : "SANDBOX");
-
-  console.log("🖥️ Frontend URL:", FRONTEND_URL);
-
-  console.log("⚙️ Backend URL:", BACKEND_URL);
+  console.log("Store ID:", store_id || "MISSING");
+  console.log("Password configured:", !!store_passwd);
+  console.log("Environment:", is_live ? "LIVE" : "SANDBOX");
+  console.log("Frontend URL:", FRONTEND_URL);
+  console.log("Backend URL:", BACKEND_URL);
+  console.log("----------------------------------------");
 
   // ============================================================
-  // Helper
-  // Validate payment with SSLCommerz
+  // HELPERS
   // ============================================================
 
-  const validatePayment = async (payment, gatewayData) => {
-    if (!store_id || !store_passwd) {
-      throw new Error("SSLCommerz credentials are not configured.");
+  const normalizeEmail = (email) => {
+    if (typeof email !== "string") return null;
+    return email.toLowerCase().trim() || null;
+  };
+
+  const getRequester = (req) => ({
+    uid: req.user?.uid || null,
+    email: normalizeEmail(req.user?.email),
+  });
+
+  const requireRequester = (req, res) => {
+    const requester = getRequester(req);
+
+    if (!requester.uid) {
+      res.status(401).json({
+        success: false,
+        error: "Authentication required.",
+      });
+
+      return null;
     }
 
-    const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
+    return requester;
+  };
 
-    const validationResponse = await sslcz.validate(gatewayData);
+  const ownsPayment = (payment, requester) => {
+    if (!payment || !requester?.uid) return false;
 
-    console.log("🔍 SSLCommerz validation response:", validationResponse);
+    // New payments use Firebase UID ownership.
+    if (payment.ownerId) {
+      return payment.ownerId === requester.uid;
+    }
+
+    // Legacy payments without ownerId can be accessed
+    // by the matching verified Firebase email.
+    return (
+      !!requester.email &&
+      normalizeEmail(
+        payment.customerEmail || payment.customer?.email
+      ) === requester.email
+    );
+  };
+
+  const getPaymentRedirect = (tran_id, status) => {
+    return (
+      `${FRONTEND_URL}/dashboard/purchases/paymentresult` +
+      `?tran_id=${encodeURIComponent(tran_id)}` +
+      `&status=${encodeURIComponent(status)}`
+    );
+  };
+
+  const createGateway = () => {
+    if (!store_id || !store_passwd) {
+      throw new Error(
+        "SSLCommerz credentials are not configured."
+      );
+    }
+
+    return new SSLCommerzPayment(
+      store_id,
+      store_passwd,
+      is_live
+    );
+  };
+
+  const validatePayment = async (payment, gatewayData) => {
+    const sslcz = createGateway();
+
+    const validationResponse = await sslcz.validate(
+      gatewayData
+    );
 
     const validationStatus = validationResponse?.status;
 
-    const validatedAmount = Number(validationResponse?.amount);
+    const validatedAmount = Number(
+      validationResponse?.amount
+    );
 
     const storedAmount = Number(payment.amount);
 
     const amountMatches =
       Number.isFinite(validatedAmount) &&
       Number.isFinite(storedAmount) &&
-      validatedAmount === storedAmount;
+      Math.abs(validatedAmount - storedAmount) < 0.01;
 
     const statusValid =
-      validationStatus === "VALID" || validationStatus === "VALIDATED";
-
-    // --------------------------------------------------------
-    // Validate transaction ID
-    // --------------------------------------------------------
+      validationStatus === "VALID" ||
+      validationStatus === "VALIDATED";
 
     const gatewayTranId =
-      gatewayData?.tran_id || validationResponse?.tran_id || null;
+      validationResponse?.tran_id ||
+      gatewayData?.tran_id ||
+      null;
 
-    const transactionMatches = gatewayTranId === payment.tran_id;
-
-    // --------------------------------------------------------
-    // Validate currency
-    // --------------------------------------------------------
+    const transactionMatches =
+      gatewayTranId === payment.tran_id;
 
     const gatewayCurrency = (
       validationResponse?.currency ||
@@ -112,58 +155,50 @@ const createPaymentRouter = (paymentsCollection, assetsCollection) => {
       .trim()
       .toUpperCase();
 
-    const storedCurrency = (payment.currency || "BDT")
+    const storedCurrency = (
+      payment.currency || "BDT"
+    )
       .toString()
       .trim()
       .toUpperCase();
 
-    const currencyMatches = gatewayCurrency === storedCurrency;
+    const currencyMatches =
+      gatewayCurrency === storedCurrency;
 
     return {
       valid:
-        statusValid && amountMatches && transactionMatches && currencyMatches,
+        statusValid &&
+        amountMatches &&
+        transactionMatches &&
+        currencyMatches,
 
       validationResponse,
-
       validationStatus,
-
       validatedAmount,
-
       storedAmount,
-
       amountMatches,
-
       gatewayTranId,
-
       transactionMatches,
-
       gatewayCurrency,
-
       storedCurrency,
-
       currencyMatches,
     };
   };
 
-  // ============================================================
-  // Helper
-  // Mark payment as successful
-  // ============================================================
-
   const markPaymentSuccessful = async (
     payment,
     gatewayData,
-    validationResponse,
+    validationResponse
   ) => {
-    // ----------------------------------------------------------
-    // Already completed
-    // ----------------------------------------------------------
-
+    // Never downgrade or overwrite a completed payment.
     if (
       payment.status === "SUCCESS" &&
       payment.purchaseStatus === "PURCHASED"
     ) {
-      console.log(`ℹ️ Payment already completed: ${payment.tran_id}`);
+      console.log(
+        "Payment already completed:",
+        payment.tran_id
+      );
 
       return;
     }
@@ -173,548 +208,550 @@ const createPaymentRouter = (paymentsCollection, assetsCollection) => {
     await paymentsCollection.updateOne(
       {
         tran_id: payment.tran_id,
+        status: { $ne: "SUCCESS" },
       },
       {
         $set: {
           status: "SUCCESS",
-
           purchaseStatus: "PURCHASED",
 
-          val_id: gatewayData?.val_id || validationResponse?.val_id || null,
+          val_id:
+            validationResponse?.val_id ||
+            gatewayData?.val_id ||
+            null,
 
           customerEmail:
-            validationResponse?.cus_email || payment.customer?.email || null,
+            normalizeEmail(validationResponse?.cus_email) ||
+            payment.customer?.email ||
+            null,
 
-          currency: validationResponse?.currency || payment.currency || "BDT",
+          currency:
+            validationResponse?.currency ||
+            payment.currency ||
+            "BDT",
 
           validationResponse,
-
           gatewayResponse: gatewayData,
 
           paidAt: payment.paidAt || now,
-
           purchasedAt: payment.purchasedAt || now,
-
           updatedAt: now,
         },
-      },
+      }
     );
 
-    console.log(`🛒 Purchase recorded: ${payment.tran_id}`);
-
-    console.log("📦 Purchased items:", payment.items);
+    console.log(
+      "Purchase recorded:",
+      payment.tran_id
+    );
   };
 
   // ============================================================
-  // Purchase History
-  //
+  // PURCHASE HISTORY
   // GET /api/payment/my-purchases
   // ============================================================
 
-  router.get("/my-purchases", async (req, res) => {
-    try {
-      const email = req.query.email?.trim().toLowerCase();
+  router.get(
+    "/my-purchases",
+    authenticate,
+    async (req, res) => {
+      try {
+        const requester = requireRequester(req, res);
 
-      if (!email) {
-        return res.status(400).json({
-          success: false,
-          error: "Customer email is required.",
+        if (!requester) return;
+
+        const ownershipConditions = [
+          { ownerId: requester.uid },
+        ];
+
+        // Support older payment records without ownerId.
+        if (requester.email) {
+          ownershipConditions.push({
+            ownerId: { $exists: false },
+            $or: [
+              { customerEmail: requester.email },
+              { "customer.email": requester.email },
+            ],
+          });
+        }
+
+        const payments = await paymentsCollection
+          .find({
+            $and: [
+              { $or: ownershipConditions },
+              {
+                status: "SUCCESS",
+                purchaseStatus: "PURCHASED",
+              },
+            ],
+          })
+          .sort({ purchasedAt: -1 })
+          .toArray();
+
+        return res.status(200).json({
+          success: true,
+
+          purchases: payments.map((payment) => ({
+            tran_id: payment.tran_id,
+            amount: payment.amount,
+            currency: payment.currency,
+            items: payment.items || [],
+            customer: payment.customer || null,
+            paidAt: payment.paidAt,
+            purchasedAt: payment.purchasedAt,
+            createdAt: payment.createdAt,
+          })),
         });
-      }
-
-      const payments = await paymentsCollection
-        .find({
-          customerEmail: email,
-
-          status: "SUCCESS",
-
-          purchaseStatus: "PURCHASED",
-        })
-        .sort({
-          purchasedAt: -1,
-        })
-        .toArray();
-
-        console.group("📦 Purchases for:", payments);
-
-      return res.status(200).json({
-        success: true,
-
-        purchases: payments.map((payment) => ({
-          tran_id: payment.tran_id,
-
-          amount: payment.amount,
-
-          currency: payment.currency,
-
-          items: payment.items || [],
-
-          customer: payment.customer || null,
-
-          paidAt: payment.paidAt,
-
-          purchasedAt: payment.purchasedAt,
-
-          createdAt: payment.createdAt,
-        })),
-      });
-    } catch (error) {
-      console.error("GET PURCHASES ERROR:", error);
-
-      return res.status(500).json({
-        success: false,
-        error: "Failed to fetch purchases.",
-      });
-    }
-  });
-
-  // ============================================================
-  // INIT PAYMENT
-  //
-  // POST /api/payment/init
-  // ============================================================
-
-  router.post("/init", async (req, res) => {
-    try {
-      console.log("\n========================================");
-
-      console.log("💳 SSLCommerz Payment Initialization");
-
-      console.log("========================================");
-
-      console.log("📥 Frontend request:", req.body);
-
-      const { items, customer } = req.body;
-
-      // --------------------------------------------------------
-      // Validate items
-      // --------------------------------------------------------
-
-      if (!Array.isArray(items) || items.length === 0) {
-        return res.status(400).json({
-          success: false,
-          error: "Payment items are required.",
-        });
-      }
-
-      // --------------------------------------------------------
-      // Validate credentials
-      // --------------------------------------------------------
-
-      if (!store_id || !store_passwd) {
-        console.error("❌ SSLCommerz credentials are missing.");
+      } catch (error) {
+        console.error("GET PURCHASES ERROR:", error);
 
         return res.status(500).json({
           success: false,
-          error: "SSLCommerz credentials are not configured on the server.",
+          error: "Failed to fetch purchases.",
         });
       }
-
-      // --------------------------------------------------------
-      // Resolve items from MongoDB
-      //
-      // NEVER trust prices from the frontend.
-      // --------------------------------------------------------
-
-      const resolvedItems = [];
-
-      for (const cartItem of items) {
-        const { itemId, quantity } = cartItem;
-
-        // ------------------------------------------------------
-        // Validate item ID
-        // ------------------------------------------------------
-
-        if (!itemId) {
-          return res.status(400).json({
-            success: false,
-            error: "Each payment item requires an itemId.",
-          });
-        }
-
-        // ------------------------------------------------------
-        // Validate quantity
-        // ------------------------------------------------------
-
-        const itemQuantity = Number(quantity || 1);
-
-        if (!Number.isInteger(itemQuantity) || itemQuantity <= 0) {
-          return res.status(400).json({
-            success: false,
-            error: `Invalid quantity for item: ${itemId}`,
-          });
-        }
-
-        // ------------------------------------------------------
-        // Find by custom asset ID
-        // ------------------------------------------------------
-
-        let asset = await assetsCollection.findOne({
-          id: itemId,
-        });
-
-        // ------------------------------------------------------
-        // Find by MongoDB ObjectId
-        // ------------------------------------------------------
-
-        if (!asset && ObjectId.isValid(itemId)) {
-          asset = await assetsCollection.findOne({
-            _id: new ObjectId(itemId),
-          });
-        }
-
-        // ------------------------------------------------------
-        // Item not found
-        // ------------------------------------------------------
-
-        if (!asset) {
-          return res.status(404).json({
-            success: false,
-            error: `Item not found: ${itemId}`,
-          });
-        }
-
-        // ------------------------------------------------------
-        // Only packages can be purchased
-        // ------------------------------------------------------
-
-        if (asset.type !== "package") {
-          return res.status(400).json({
-            success: false,
-            error: `Item is not a purchasable package: ${itemId}`,
-          });
-        }
-
-        // ------------------------------------------------------
-        // Authoritative price
-        // ------------------------------------------------------
-
-        const amount = Number(asset.data?.amount || 0);
-
-        if (!Number.isFinite(amount) || amount <= 0) {
-          return res.status(400).json({
-            success: false,
-            error: `Item has an invalid price: ${itemId}`,
-          });
-        }
-
-        // ------------------------------------------------------
-        // Item snapshot
-        // ------------------------------------------------------
-
-        const resolvedItemId = asset.id || asset._id?.toString();
-
-        resolvedItems.push({
-          itemId: resolvedItemId,
-
-          assetId: resolvedItemId,
-
-          type: asset.type || null,
-
-          name: asset.data?.name || "Unnamed Item",
-
-          unitAmount: amount,
-
-          quantity: itemQuantity,
-
-          total: amount * itemQuantity,
-        });
-      }
-
-      // --------------------------------------------------------
-      // Calculate authoritative total
-      // --------------------------------------------------------
-
-      const totalAmount = resolvedItems.reduce(
-        (total, item) => total + item.total,
-        0,
-      );
-
-      console.log("💰 Calculated total:", totalAmount);
-
-      // --------------------------------------------------------
-      // Amount limits
-      // --------------------------------------------------------
-
-      if (totalAmount < 10) {
-        return res.status(400).json({
-          success: false,
-          error: "Minimum SSLCommerz payment amount is BDT 10.",
-        });
-      }
-
-      if (totalAmount > 500000) {
-        return res.status(400).json({
-          success: false,
-          error: "Maximum SSLCommerz payment amount is BDT 500,000.",
-        });
-      }
-
-      // --------------------------------------------------------
-      // Generate transaction ID
-      // --------------------------------------------------------
-
-      const tran_id = `TXN_${Date.now()}_${Math.random()
-        .toString(36)
-        .substring(2, 8)
-        .toUpperCase()}`;
-
-      // --------------------------------------------------------
-      // Customer
-      // --------------------------------------------------------
-
-      const cus_name = customer?.name || "Customer";
-
-      const cus_email = customer?.email || "customer@example.com";
-
-      const cus_phone = customer?.phone || "01700000000";
-
-      // --------------------------------------------------------
-      // SSLCommerz request
-      // --------------------------------------------------------
-
-      const data = {
-        total_amount: totalAmount.toFixed(2),
-
-        currency: "BDT",
-
-        tran_id,
-
-        success_url: `${BACKEND_URL}/api/payment/success/${tran_id}`,
-
-        fail_url: `${BACKEND_URL}/api/payment/fail/${tran_id}`,
-
-        cancel_url: `${BACKEND_URL}/api/payment/cancel/${tran_id}`,
-
-        ipn_url: `${BACKEND_URL}/api/payment/ipn`,
-
-        shipping_method: "NO",
-
-        product_name: resolvedItems
-          .map((item) => item.name)
-          .join(", ")
-          .substring(0, 255),
-
-        product_category: "Website Package",
-
-        product_profile: "general",
-
-        cus_name,
-
-        cus_email,
-
-        cus_add1: "Dhaka",
-
-        cus_add2: "Dhaka",
-
-        cus_city: "Dhaka",
-
-        cus_state: "Dhaka",
-
-        cus_postcode: "1000",
-
-        cus_country: "Bangladesh",
-
-        cus_phone,
-
-        cus_fax: "",
-      };
-
-      console.log("📤 Sending request to SSLCommerz...");
-
-      // --------------------------------------------------------
-      // Initialize SSLCommerz
-      // --------------------------------------------------------
-
-      const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
-
-      const apiResponse = await sslcz.init(data);
-
-      console.log("📥 SSLCommerz response:", apiResponse);
-
-      // --------------------------------------------------------
-      // Empty response
-      // --------------------------------------------------------
-
-      if (!apiResponse) {
-        return res.status(502).json({
-          success: false,
-          error: "Empty response received from SSLCommerz.",
-        });
-      }
-
-      // --------------------------------------------------------
-      // SSLCommerz rejected
-      // --------------------------------------------------------
-
-      if (apiResponse.status !== "SUCCESS") {
-        console.error("❌ SSLCommerz rejected payment initialization.");
-
-        console.error("Status:", apiResponse.status);
-
-        console.error("Reason:", apiResponse.failedreason);
-
-        return res.status(400).json({
-          success: false,
-          error:
-            apiResponse.failedreason ||
-            "SSLCommerz rejected the payment request.",
-
-          status: apiResponse.status,
-        });
-      }
-
-      // --------------------------------------------------------
-      // Gateway URL
-      // --------------------------------------------------------
-
-      const gatewayUrl =
-        apiResponse.GatewayPageURL || apiResponse.redirectGatewayURL;
-
-      if (!gatewayUrl) {
-        return res.status(502).json({
-          success: false,
-          error: "SSLCommerz did not return a payment gateway URL.",
-        });
-      }
-
-      // --------------------------------------------------------
-      // Save pending payment
-      // --------------------------------------------------------
-
-      const now = new Date();
-
-      await paymentsCollection.insertOne({
-        tran_id,
-
-        amount: totalAmount,
-
-        currency: "BDT",
-
-        items: resolvedItems,
-
-        customer: {
-          name: cus_name,
-
-          email: cus_email,
-
-          phone: cus_phone,
-        },
-
-        status: "PENDING",
-
-        purchaseStatus: "PENDING",
-
-        sessionkey: apiResponse.sessionkey || null,
-
-        createdAt: now,
-
-        updatedAt: now,
-      });
-
-      console.log("💾 Payment saved as PENDING.");
-
-      // --------------------------------------------------------
-      // Return gateway URL
-      // --------------------------------------------------------
-
-      return res.status(200).json({
-        success: true,
-
-        url: gatewayUrl,
-
-        tran_id,
-
-        amount: totalAmount,
-
-        items: resolvedItems,
-      });
-    } catch (error) {
-      console.error("\n❌ PAYMENT INIT ERROR");
-
-      console.error("Message:", error.message);
-
-      console.error("Stack:", error.stack);
-
-      return res.status(500).json({
-        success: false,
-
-        error:
-          error.message ||
-          "Internal server error during payment initialization.",
-      });
     }
-  });
+  );
 
   // ============================================================
-  // SUCCESS
-  //
-  // POST /api/payment/success/:tran_id
+  // INITIALIZE PAYMENT
+  // POST /api/payment/init
   // ============================================================
 
-  router.post("/success/:tran_id", async (req, res) => {
-    const { tran_id } = req.params;
+  router.post(
+    "/init",
+    authenticate,
+    async (req, res) => {
+      try {
+        const requester = requireRequester(req, res);
 
-    try {
-      console.log("\n========================================");
+        if (!requester) return;
 
-      console.log("✅ SUCCESS CALLBACK:", tran_id);
+        const { items, customer } = req.body;
 
-      console.log("📥 SSLCommerz response:", req.body);
+        if (!Array.isArray(items) || items.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: "Payment items are required.",
+          });
+        }
 
-      // --------------------------------------------------------
-      // Find payment
-      // --------------------------------------------------------
+        if (!store_id || !store_passwd) {
+          return res.status(500).json({
+            success: false,
+            error: "SSLCommerz credentials are not configured.",
+          });
+        }
 
-      const payment = await paymentsCollection.findOne({
-        tran_id,
-      });
+        if (!requester.email) {
+          return res.status(400).json({
+            success: false,
+            error: "Your Firebase account must have an email address.",
+          });
+        }
 
-      if (!payment) {
-        console.error("❌ Payment record not found:", tran_id);
+        const resolvedItems = [];
 
-        return res.redirect(
-          `${FRONTEND_URL}/dashboard/payments/paymentSuccessPage?payment=error&tran_id=${encodeURIComponent(
-            tran_id,
-          )}`,
-        );
-      }
+        for (const cartItem of items) {
+          const { itemId, quantity } = cartItem;
 
-      // --------------------------------------------------------
-      // Validate with SSLCommerz
-      // --------------------------------------------------------
+          if (
+            typeof itemId !== "string" ||
+            !itemId.trim()
+          ) {
+            return res.status(400).json({
+              success: false,
+              error: "Each payment item requires a valid itemId.",
+            });
+          }
 
-      const result = await validatePayment(payment, req.body);
+          const itemQuantity = Number(quantity || 1);
 
-      // --------------------------------------------------------
-      // Invalid payment
-      // --------------------------------------------------------
+          if (
+            !Number.isInteger(itemQuantity) ||
+            itemQuantity <= 0 ||
+            itemQuantity > 100
+          ) {
+            return res.status(400).json({
+              success: false,
+              error: `Invalid quantity for item: ${itemId}`,
+            });
+          }
 
-      if (!result.valid) {
-        console.error("❌ Payment validation failed:", {
+          // Find a purchasable asset.
+          let asset = await assetsCollection.findOne({
+            id: itemId,
+          });
+
+          if (!asset && ObjectId.isValid(itemId)) {
+            asset = await assetsCollection.findOne({
+              _id: new ObjectId(itemId),
+            });
+          }
+
+          let matchedCourse = null;
+
+          // If the item is not an asset, search nested courses.
+          if (!asset) {
+            const parentAsset = await assetsCollection.findOne({
+              "data.courses": {
+                $elemMatch: {
+                  $or: [
+                    { courseId: itemId },
+                    { _id: itemId },
+                    { id: itemId },
+                  ],
+                },
+              },
+            });
+
+            if (parentAsset?.data?.courses) {
+              matchedCourse = parentAsset.data.courses.find(
+                (course) =>
+                  course.courseId === itemId ||
+                  course._id === itemId ||
+                  course.id === itemId
+              );
+            }
+          }
+
+          if (!asset && !matchedCourse) {
+            return res.status(404).json({
+              success: false,
+              error: `Item not found: ${itemId}`,
+            });
+          }
+
+          let amount = 0;
+          let itemName = "Unnamed Item";
+
+          if (matchedCourse) {
+            amount = Number(matchedCourse.price || 0);
+
+            itemName =
+              matchedCourse.title ||
+              matchedCourse.name ||
+              "Course Item";
+          } else {
+            if (
+              asset.type !== "package" &&
+              asset.type !== "course"
+            ) {
+              return res.status(400).json({
+                success: false,
+                error: `Item is not purchasable: ${itemId}`,
+              });
+            }
+
+            amount = Number(
+              asset.data?.amount ||
+              asset.data?.price ||
+              0
+            );
+
+            itemName =
+              asset.data?.name ||
+              asset.data?.title ||
+              "Unnamed Item";
+          }
+
+          if (
+            !Number.isFinite(amount) ||
+            amount <= 0
+          ) {
+            return res.status(400).json({
+              success: false,
+              error: `Invalid price for item: ${itemId}`,
+            });
+          }
+
+          const resolvedItemId = matchedCourse
+            ? matchedCourse.courseId ||
+              matchedCourse._id ||
+              matchedCourse.id
+            : asset.id || asset._id?.toString();
+
+          resolvedItems.push({
+            itemId: String(resolvedItemId),
+            assetId: String(resolvedItemId),
+
+            type: matchedCourse
+              ? "course"
+              : asset.type || null,
+
+            name: String(itemName).substring(0, 255),
+
+            unitAmount: amount,
+            quantity: itemQuantity,
+            total: Math.round(
+              amount * itemQuantity * 100
+            ) / 100,
+          });
+        }
+
+        const totalAmount = Math.round(
+          resolvedItems.reduce(
+            (total, item) => total + item.total,
+            0
+          ) * 100
+        ) / 100;
+
+        if (totalAmount < 10) {
+          return res.status(400).json({
+            success: false,
+            error: "Minimum SSLCommerz payment amount is BDT 10.",
+          });
+        }
+
+        if (totalAmount > 500000) {
+          return res.status(400).json({
+            success: false,
+            error: "Maximum SSLCommerz payment amount is BDT 500,000.",
+          });
+        }
+
+        const tran_id =
+          `TXN_${Date.now()}_` +
+          Math.random()
+            .toString(36)
+            .substring(2, 8)
+            .toUpperCase();
+
+        const cus_name =
+          String(customer?.name || "Customer").substring(0, 50);
+
+        // Never trust the frontend's customer email.
+        const cus_email = requester.email;
+
+        const cus_phone = String(
+          customer?.phone || "01700000000"
+        ).substring(0, 20);
+
+        const gatewayData = {
+          total_amount: totalAmount.toFixed(2),
+          currency: "BDT",
           tran_id,
 
-          validationStatus: result.validationStatus,
+          success_url:
+            `${BACKEND_URL}/api/payment/success/${tran_id}`,
 
-          storedAmount: result.storedAmount,
+          fail_url:
+            `${BACKEND_URL}/api/payment/fail/${tran_id}`,
 
-          validatedAmount: result.validatedAmount,
+          cancel_url:
+            `${BACKEND_URL}/api/payment/cancel/${tran_id}`,
 
-          amountMatches: result.amountMatches,
+          ipn_url:
+            `${BACKEND_URL}/api/payment/ipn`,
 
-          gatewayTranId: result.gatewayTranId,
+          shipping_method: "NO",
 
-          transactionMatches: result.transactionMatches,
+          product_name: resolvedItems
+            .map((item) => item.name)
+            .join(", ")
+            .substring(0, 255),
 
-          gatewayCurrency: result.gatewayCurrency,
+          product_category: "Website Package",
+          product_profile: "general",
 
-          storedCurrency: result.storedCurrency,
+          cus_name,
+          cus_email,
+          cus_phone,
 
-          currencyMatches: result.currencyMatches,
+          cus_add1: "Dhaka",
+          cus_add2: "Dhaka",
+          cus_city: "Dhaka",
+          cus_state: "Dhaka",
+          cus_postcode: "1000",
+          cus_country: "Bangladesh",
+          cus_fax: "",
+        };
+
+        const sslcz = createGateway();
+
+        const apiResponse = await sslcz.init(gatewayData);
+
+        if (
+          !apiResponse ||
+          apiResponse.status !== "SUCCESS"
+        ) {
+          return res.status(400).json({
+            success: false,
+            error:
+              apiResponse?.failedreason ||
+              "SSLCommerz rejected the payment request.",
+            status: apiResponse?.status,
+          });
+        }
+
+        const gatewayUrl =
+          apiResponse.GatewayPageURL ||
+          apiResponse.redirectGatewayURL;
+
+        if (!gatewayUrl) {
+          return res.status(502).json({
+            success: false,
+            error: "SSLCommerz did not return a payment gateway URL.",
+          });
+        }
+
+        const now = new Date();
+
+        const payment = {
+          tran_id,
+
+          // Firebase ownership.
+          ownerId: requester.uid,
+          customerEmail: requester.email,
+
+          amount: totalAmount,
+          currency: "BDT",
+
+          items: resolvedItems,
+
+          customer: {
+            name: cus_name,
+            email: cus_email,
+            phone: cus_phone,
+          },
+
+          status: "PENDING",
+          purchaseStatus: "PENDING",
+
+          sessionkey: apiResponse.sessionkey || null,
+
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await paymentsCollection.insertOne(payment);
+
+        console.log(
+          "Payment saved as PENDING:",
+          tran_id
+        );
+
+        return res.status(200).json({
+          success: true,
+          url: gatewayUrl,
+          tran_id,
+          amount: totalAmount,
+          items: resolvedItems,
+        });
+      } catch (error) {
+        console.error("PAYMENT INIT ERROR:", error);
+
+        return res.status(500).json({
+          success: false,
+          error:
+            error.message ||
+            "Internal server error during payment initialization.",
+        });
+      }
+    }
+  );
+
+  // ============================================================
+  // SUCCESS CALLBACK
+  // POST /api/payment/success/:tran_id
+  //
+  // Public: SSLCommerz must be able to call this endpoint.
+  // ============================================================
+
+  router.post(
+    "/success/:tran_id",
+    async (req, res) => {
+      const { tran_id } = req.params;
+
+      try {
+        const payment = await paymentsCollection.findOne({
+          tran_id,
         });
 
-        // Do not overwrite an already successful payment.
+        if (!payment) {
+          return res.redirect(
+            getPaymentRedirect(tran_id, "ERROR")
+          );
+        }
+
+        const result = await validatePayment(
+          payment,
+          req.body
+        );
+
+        if (!result.valid) {
+          console.error(
+            "Payment validation failed:",
+            tran_id,
+            result
+          );
+
+          if (
+            !(
+              payment.status === "SUCCESS" &&
+              payment.purchaseStatus === "PURCHASED"
+            )
+          ) {
+            await paymentsCollection.updateOne(
+              {
+                tran_id,
+                status: { $ne: "SUCCESS" },
+              },
+              {
+                $set: {
+                  status: "FAILED",
+                  purchaseStatus: "NOT_PURCHASED",
+                  validationResponse:
+                    result.validationResponse,
+                  updatedAt: new Date(),
+                },
+              }
+            );
+          }
+
+          return res.redirect(
+            getPaymentRedirect(tran_id, "FAILED")
+          );
+        }
+
+        await markPaymentSuccessful(
+          payment,
+          req.body,
+          result.validationResponse
+        );
+
+        return res.redirect(
+          getPaymentRedirect(tran_id, "SUCCESS")
+        );
+      } catch (error) {
+        console.error(
+          "SUCCESS CALLBACK ERROR:",
+          error
+        );
+
+        return res.redirect(
+          getPaymentRedirect(tran_id, "ERROR")
+        );
+      }
+    }
+  );
+
+  // ============================================================
+  // FAIL CALLBACK
+  // ============================================================
+
+  router.post(
+    "/fail/:tran_id",
+    async (req, res) => {
+      const { tran_id } = req.params;
+
+      try {
+        const payment = await paymentsCollection.findOne({
+          tran_id,
+        });
+
         if (
+          payment &&
           !(
             payment.status === "SUCCESS" &&
             payment.purchaseStatus === "PURCHASED"
@@ -723,378 +760,198 @@ const createPaymentRouter = (paymentsCollection, assetsCollection) => {
           await paymentsCollection.updateOne(
             {
               tran_id,
+              status: { $ne: "SUCCESS" },
             },
             {
               $set: {
                 status: "FAILED",
-
                 purchaseStatus: "NOT_PURCHASED",
-
-                validationResponse: result.validationResponse,
-
+                gatewayResponse: req.body,
                 updatedAt: new Date(),
               },
-            },
+            }
           );
         }
 
         return res.redirect(
-          `${FRONTEND_URL}/dashboard/payments/paymentFailedPage?tran_id=${encodeURIComponent(
-            tran_id,
-          )}`,
+          getPaymentRedirect(tran_id, "FAILED")
         );
-      }
+      } catch (error) {
+        console.error("FAIL CALLBACK ERROR:", error);
 
-      // --------------------------------------------------------
-      // Mark successful
-      // --------------------------------------------------------
-
-      await markPaymentSuccessful(payment, req.body, result.validationResponse);
-
-      // --------------------------------------------------------
-      // Redirect to frontend success page
-      // --------------------------------------------------------
-
-      return res.redirect(
-        `${FRONTEND_URL}/dashboard/payments/paymentSuccessPage?tran_id=${encodeURIComponent(
-          tran_id,
-        )}`,
-      );
-    } catch (error) {
-      console.error("❌ SUCCESS CALLBACK ERROR:", error);
-
-      return res.redirect(
-        `${FRONTEND_URL}/dashboard/payments/paymentFailedPage?payment=error&tran_id=${encodeURIComponent(
-          tran_id,
-        )}`,
-      );
-    }
-  });
-
-  // ============================================================
-  // FAIL
-  //
-  // POST /api/payment/fail/:tran_id
-  // ============================================================
-
-  router.post("/fail/:tran_id", async (req, res) => {
-    const { tran_id } = req.params;
-
-    try {
-      console.log(`⚠️ Payment failed: ${tran_id}`);
-
-      const payment = await paymentsCollection.findOne({
-        tran_id,
-      });
-
-      // --------------------------------------------------------
-      // Never overwrite an already successful payment
-      // --------------------------------------------------------
-
-      if (
-        payment &&
-        !(
-          payment.status === "SUCCESS" && payment.purchaseStatus === "PURCHASED"
-        )
-      ) {
-        await paymentsCollection.updateOne(
-          {
-            tran_id,
-          },
-          {
-            $set: {
-              status: "FAILED",
-
-              purchaseStatus: "NOT_PURCHASED",
-
-              gatewayResponse: req.body,
-
-              updatedAt: new Date(),
-            },
-          },
-        );
-      }
-
-      // --------------------------------------------------------
-      // If already successful, send user to success page
-      // --------------------------------------------------------
-
-      if (
-        payment &&
-        payment.status === "SUCCESS" &&
-        payment.purchaseStatus === "PURCHASED"
-      ) {
         return res.redirect(
-          `${FRONTEND_URL}/dashboard/payments/paymentSuccessPage?tran_id=${encodeURIComponent(
-            tran_id,
-          )}`,
+          getPaymentRedirect(tran_id, "ERROR")
         );
       }
-
-      return res.redirect(
-        `${FRONTEND_URL}/dashboard/payments/paymentFailedPage?tran_id=${encodeURIComponent(
-          tran_id,
-        )}`,
-      );
-    } catch (error) {
-      console.error("❌ FAIL CALLBACK ERROR:", error);
-
-      return res.redirect(
-        `${FRONTEND_URL}/dashboard/payments/paymentFailedPage?payment=error&tran_id=${encodeURIComponent(
-          tran_id,
-        )}`,
-      );
     }
-  });
+  );
 
   // ============================================================
-  // CANCEL
-  //
-  // POST /api/payment/cancel/:tran_id
+  // CANCEL CALLBACK
   // ============================================================
 
-  router.post("/cancel/:tran_id", async (req, res) => {
-    const { tran_id } = req.params;
+  router.post(
+    "/cancel/:tran_id",
+    async (req, res) => {
+      const { tran_id } = req.params;
 
-    try {
-      console.log(`⚠️ Payment cancelled: ${tran_id}`);
+      try {
+        const payment = await paymentsCollection.findOne({
+          tran_id,
+        });
 
-      const payment = await paymentsCollection.findOne({
-        tran_id,
-      });
-
-      // --------------------------------------------------------
-      // Never overwrite an already successful payment
-      // --------------------------------------------------------
-
-      if (
-        payment &&
-        !(
-          payment.status === "SUCCESS" && payment.purchaseStatus === "PURCHASED"
-        )
-      ) {
-        await paymentsCollection.updateOne(
-          {
-            tran_id,
-          },
-          {
-            $set: {
-              status: "CANCELLED",
-
-              purchaseStatus: "NOT_PURCHASED",
-
-              gatewayResponse: req.body,
-
-              updatedAt: new Date(),
+        if (
+          payment &&
+          !(
+            payment.status === "SUCCESS" &&
+            payment.purchaseStatus === "PURCHASED"
+          )
+        ) {
+          await paymentsCollection.updateOne(
+            {
+              tran_id,
+              status: { $ne: "SUCCESS" },
             },
-          },
-        );
-      }
+            {
+              $set: {
+                status: "CANCELLED",
+                purchaseStatus: "NOT_PURCHASED",
+                gatewayResponse: req.body,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
 
-      // --------------------------------------------------------
-      // If already successful, send user to success page
-      // --------------------------------------------------------
-
-      if (
-        payment &&
-        payment.status === "SUCCESS" &&
-        payment.purchaseStatus === "PURCHASED"
-      ) {
         return res.redirect(
-          `${FRONTEND_URL}/dashboard/payments/paymentSuccessPage?tran_id=${encodeURIComponent(
-            tran_id,
-          )}`,
+          getPaymentRedirect(tran_id, "CANCELLED")
+        );
+      } catch (error) {
+        console.error("CANCEL CALLBACK ERROR:", error);
+
+        return res.redirect(
+          getPaymentRedirect(tran_id, "ERROR")
         );
       }
-
-      return res.redirect(
-        `${FRONTEND_URL}/dashboard/payments/paymentCancelledPage?tran_id=${encodeURIComponent(
-          tran_id,
-        )}`,
-      );
-    } catch (error) {
-      console.error("❌ CANCEL CALLBACK ERROR:", error);
-
-      return res.redirect(
-        `${FRONTEND_URL}/dashboard/payments/paymentFailedPage?payment=error&tran_id=${encodeURIComponent(
-          tran_id,
-        )}`,
-      );
     }
-  });
+  );
 
   // ============================================================
   // IPN
-  //
   // POST /api/payment/ipn
+  //
+  // Public: validated through SSLCommerz, not Firebase.
   // ============================================================
 
-  router.post("/ipn", async (req, res) => {
-    try {
-      console.log("\n========================================");
+  router.post(
+    "/ipn",
+    async (req, res) => {
+      try {
+        const { tran_id } = req.body;
 
-      console.log("📡 SSLCommerz IPN RECEIVED");
+        if (!tran_id) {
+          return res.status(400).json({
+            success: false,
+            error: "Transaction ID missing.",
+          });
+        }
 
-      console.log("========================================");
-
-      console.log(req.body);
-
-      const { tran_id } = req.body;
-
-      if (!tran_id) {
-        return res.status(400).json({
-          success: false,
-          error: "Transaction ID missing.",
+        const payment = await paymentsCollection.findOne({
+          tran_id,
         });
-      }
 
-      // --------------------------------------------------------
-      // Find payment
-      // --------------------------------------------------------
+        if (!payment) {
+          return res.status(404).json({
+            success: false,
+            error: "Payment record not found.",
+          });
+        }
 
-      const payment = await paymentsCollection.findOne({
-        tran_id,
-      });
-
-      if (!payment) {
-        console.error("❌ Payment record not found:", tran_id);
-
-        return res.status(404).json({
-          success: false,
-          error: "Payment record not found.",
-        });
-      }
-
-      // --------------------------------------------------------
-      // Validate
-      // --------------------------------------------------------
-
-      const result = await validatePayment(payment, req.body);
-
-      if (result.valid) {
-        await markPaymentSuccessful(
+        const result = await validatePayment(
           payment,
-          req.body,
-          result.validationResponse,
+          req.body
         );
 
-        console.log(`✅ IPN payment validated: ${tran_id}`);
-      } else {
-        console.log(`⚠️ IPN payment not validated: ${tran_id}`);
+        if (result.valid) {
+          await markPaymentSuccessful(
+            payment,
+            req.body,
+            result.validationResponse
+          );
+        }
 
-        console.log({
-          validationStatus: result.validationStatus,
+        return res.status(200).json({
+          success: true,
+        });
+      } catch (error) {
+        console.error("IPN ERROR:", error);
 
-          storedAmount: result.storedAmount,
-
-          validatedAmount: result.validatedAmount,
-
-          amountMatches: result.amountMatches,
-
-          gatewayTranId: result.gatewayTranId,
-
-          transactionMatches: result.transactionMatches,
-
-          gatewayCurrency: result.gatewayCurrency,
-
-          storedCurrency: result.storedCurrency,
-
-          currencyMatches: result.currencyMatches,
+        return res.status(500).json({
+          success: false,
+          error: "IPN processing failed.",
         });
       }
-
-      // --------------------------------------------------------
-      // Acknowledge IPN
-      // --------------------------------------------------------
-
-      return res.status(200).json({
-        success: true,
-      });
-    } catch (error) {
-      console.error("❌ IPN ERROR:", error);
-
-      return res.status(500).json({
-        success: false,
-
-        error: error.message || "IPN processing failed.",
-      });
     }
-  });
+  );
 
   // ============================================================
   // PAYMENT STATUS
-  //
   // GET /api/payment/status/:tran_id
-  //
-  // Used by the frontend payment result page.
   // ============================================================
 
-  router.get("/status/:tran_id", async (req, res) => {
-    try {
-      const { tran_id } = req.params;
+  router.get(
+    "/status/:tran_id",
+    authenticate,
+    async (req, res) => {
+      try {
+        const requester = requireRequester(req, res);
 
-      const payment = await paymentsCollection.findOne(
-        {
+        if (!requester) return;
+
+        const { tran_id } = req.params;
+
+        const payment = await paymentsCollection.findOne({
           tran_id,
-        },
-        {
-          projection: {
-            _id: 0,
+        });
 
-            tran_id: 1,
+        if (!payment) {
+          return res.status(404).json({
+            success: false,
+            error: "Payment not found.",
+          });
+        }
 
-            amount: 1,
+        if (!ownsPayment(payment, requester)) {
+          return res.status(403).json({
+            success: false,
+            error: "You do not have access to this payment.",
+          });
+        }
 
-            currency: 1,
+        return res.status(200).json({
+          success: true,
 
-            items: 1,
+          tran_id: payment.tran_id,
+          amount: payment.amount,
+          currency: payment.currency,
+          items: payment.items,
+          customer: payment.customer,
+          status: payment.status,
+          purchaseStatus: payment.purchaseStatus,
+          paidAt: payment.paidAt,
+          purchasedAt: payment.purchasedAt,
+          createdAt: payment.createdAt,
+        });
+      } catch (error) {
+        console.error("PAYMENT STATUS ERROR:", error);
 
-            customer: 1,
-
-            status: 1,
-
-            purchaseStatus: 1,
-
-            paidAt: 1,
-
-            purchasedAt: 1,
-
-            createdAt: 1,
-          },
-        },
-      );
-
-      if (!payment) {
-        return res.status(404).json({
+        return res.status(500).json({
           success: false,
-
-          error: "Payment not found.",
+          error: "Unable to retrieve payment status.",
         });
       }
-
-      return res.status(200).json({
-        success: true,
-        tran_id: payment.tran_id,
-        amount: payment.amount,
-        currency: payment.currency,
-        items: payment.items || [],
-        customer: payment.customer || null,
-        status: payment.status,
-        purchaseStatus: payment.purchaseStatus,
-        paidAt: payment.paidAt,
-        purchasedAt: payment.purchasedAt,
-        createdAt: payment.createdAt,
-      });
-    } catch (error) {
-      console.error("❌ PAYMENT STATUS ERROR:", error);
-
-      return res.status(500).json({
-        success: false,
-
-        error: "Unable to retrieve payment status.",
-      });
     }
-  });
+  );
 
   return router;
 };

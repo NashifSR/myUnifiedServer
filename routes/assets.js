@@ -3,1052 +3,1078 @@ const { randomUUID } = require("crypto");
 const { ObjectId } = require("mongodb");
 const multer = require("multer");
 
+// ============================================================
+// ASSETS ROUTER
+// ============================================================
+
 const createAssetsRouter = (
-    assetsCollection,
-    cloudinary
+  assetsCollection,
+  cloudinary,
+  authenticate,
+  optionalAuthenticate,
 ) => {
-    const router = express.Router();
+  if (typeof authenticate !== "function") {
+    throw new Error(
+      "Assets router requires Firebase authentication middleware.",
+    );
+  }
 
-    // ============================================================
-    // MULTER
-    // ============================================================
+  if (typeof optionalAuthenticate !== "function") {
+    throw new Error(
+      "Assets router requires optional Firebase authentication middleware.",
+    );
+  }
 
-    const upload = multer({
-        storage: multer.memoryStorage(),
-        limits: {
-            fileSize: 10 * 1024 * 1024, // 10 MB
+  const router = express.Router();
+
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 10 * 1024 * 1024,
+    },
+  });
+
+  const SUPER_ADMIN_EMAIL = (
+    process.env.SUPER_ADMIN_EMAIL || "tvetucep@gmail.com"
+  )
+    .toLowerCase()
+    .trim();
+
+  // ==========================================================
+  // PROFILE UNIQUE INDEX
+  // ==========================================================
+
+  let profileIndexPromise = null;
+
+  const ensureProfileIndex = async () => {
+    if (!profileIndexPromise) {
+      profileIndexPromise = assetsCollection.createIndex(
+        { ownerId: 1, type: 1 },
+        {
+          unique: true,
+          partialFilterExpression: {
+            type: "user_profile",
+          },
+          name: "unique_user_profile_per_owner",
         },
+      );
+    }
+
+    try {
+      await profileIndexPromise;
+    } catch (error) {
+      profileIndexPromise = null;
+      throw error;
+    }
+  };
+
+  // ==========================================================
+  // GENERAL HELPERS
+  // ==========================================================
+
+  const buildIdQuery = (assetId) => {
+    if (ObjectId.isValid(assetId)) {
+      return {
+        $or: [{ id: assetId }, { _id: new ObjectId(assetId) }],
+      };
+    }
+
+    return { id: assetId };
+  };
+
+  const normalizeEmail = (email) => {
+    if (typeof email !== "string") return null;
+
+    return email.toLowerCase().trim() || null;
+  };
+
+  const getRequester = (req) => {
+    const uid = req.user?.uid || null;
+    const email = normalizeEmail(req.user?.email);
+
+    return {
+      uid,
+      email,
+      isSuperAdmin: email === SUPER_ADMIN_EMAIL,
+    };
+  };
+
+  const requireRequester = (req, res) => {
+    const requester = getRequester(req);
+
+    if (!requester.uid) {
+      res.status(401).json({
+        success: false,
+        error: "Authentication required.",
+      });
+
+      return null;
+    }
+
+    return requester;
+  };
+
+  const parseJSON = (value, fallback = null) => {
+    if (typeof value !== "string") return value;
+
+    try {
+      return JSON.parse(value);
+    } catch {
+      return fallback;
+    }
+  };
+
+  const parseAssetPayload = (value) => {
+    const payload = parseJSON(value, null);
+
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return null;
+    }
+
+    return payload;
+  };
+
+  const normalizeAccess = (access) => {
+    access = parseJSON(access, access);
+
+    if (!Array.isArray(access)) return [];
+
+    return access
+      .map((item) => ({
+        email: normalizeEmail(item?.email),
+        role: String(item?.role || "viewer").toLowerCase(),
+      }))
+      .filter((item) => item.email);
+  };
+
+  // ==========================================================
+  // ACCESS CONTROL
+  // ==========================================================
+
+  const isPublicAsset = (asset) =>
+    (asset.access || []).some(
+      (item) =>
+        normalizeEmail(item.email) === "anyone" &&
+        String(item.role || "").toLowerCase() === "anyone",
+    );
+
+  const canReadAsset = (asset, requester) => {
+    // Personal profiles are always private.
+    if (asset.type === "user_profile") {
+      return !!requester.uid && asset.ownerId === requester.uid;
+    }
+
+    // Public assets.
+    if (isPublicAsset(asset)) {
+      return true;
+    }
+
+    // All remaining assets require authentication.
+    if (!requester.uid) {
+      return false;
+    }
+
+    // UID ownership.
+    if (asset.ownerId === requester.uid) {
+      return true;
+    }
+
+    // Legacy email ownership.
+    if (
+      requester.email &&
+      normalizeEmail(asset.ownerEmail) === requester.email
+    ) {
+      return true;
+    }
+
+    // Shared asset access.
+    return (asset.access || []).some((item) => {
+      const accessEmail = normalizeEmail(item.email);
+      const role = String(item.role || "").toLowerCase();
+
+      if (accessEmail === "user" && role === "user") {
+        return true;
+      }
+
+      return !!requester.email && accessEmail === requester.email;
+    });
+  };
+
+  const canWriteAsset = (asset, requester) => {
+    // Personal profiles cannot be modified by admins
+    // or other users through this generic permission system.
+    if (asset.type === "user_profile") {
+      return !!requester.uid && asset.ownerId === requester.uid;
+    }
+
+    // Super-admin access for generic assets.
+    if (requester.isSuperAdmin) {
+      return true;
+    }
+
+    // UID ownership.
+    if (asset.ownerId === requester.uid) {
+      return true;
+    }
+
+    // Legacy email ownership.
+    if (
+      requester.email &&
+      normalizeEmail(asset.ownerEmail) === requester.email
+    ) {
+      return true;
+    }
+
+    // Explicit editor permissions.
+    return (asset.access || []).some(
+      (item) =>
+        !!requester.email &&
+        normalizeEmail(item.email) === requester.email &&
+        ["admin", "editor", "owner"].includes(
+          String(item.role || "").toLowerCase(),
+        ),
+    );
+  };
+
+  // ==========================================================
+  // CLOUDINARY HELPERS
+  // ==========================================================
+
+  const uploadFile = async (file, assetId) => {
+    if (!cloudinary?.uploader) {
+      throw new Error("Cloudinary is not configured.");
+    }
+
+    const base64 = file.buffer.toString("base64");
+
+    const dataUri = `data:${file.mimetype};base64,${base64}`;
+
+    const result = await cloudinary.uploader.upload(dataUri, {
+      folder: `universalAssets/${assetId}`,
+      resource_type: "auto",
     });
 
-    // ============================================================
-    // HELPERS
-    // ============================================================
-
-    const buildIdQuery = (assetId) => {
-        if (ObjectId.isValid(assetId)) {
-            return {
-                $or: [
-                    { id: assetId },
-                    { _id: new ObjectId(assetId) },
-                ],
-            };
-        }
-
-        return {
-            id: assetId,
-        };
+    return {
+      provider: "cloudinary",
+      url: result.secure_url,
+      publicId: result.public_id,
+      resourceType: result.resource_type,
+      format: result.format || null,
+      width: result.width || null,
+      height: result.height || null,
     };
+  };
 
-    const normalizeEmail = (email) => {
-        if (typeof email !== "string") {
-            return null;
+  const getCloudinaryFiles = (value, results = []) => {
+    if (!value || typeof value !== "object") {
+      return results;
+    }
+
+    if (Array.isArray(value)) {
+      value.forEach((item) => getCloudinaryFiles(item, results));
+
+      return results;
+    }
+
+    if (value.provider === "cloudinary" && value.publicId) {
+      results.push(value);
+    }
+
+    Object.values(value).forEach((child) => {
+      if (child && typeof child === "object") {
+        getCloudinaryFiles(child, results);
+      }
+    });
+
+    return results;
+  };
+
+  const deleteCloudinaryFile = async (file) => {
+    if (!file?.publicId || !cloudinary?.uploader) {
+      return;
+    }
+
+    try {
+      await cloudinary.uploader.destroy(file.publicId, {
+        resource_type: file.resourceType || "image",
+      });
+    } catch (error) {
+      console.error(
+        "Cloudinary deletion failed:",
+        file.publicId,
+        error.message,
+      );
+    }
+  };
+
+  const deleteCloudinaryFiles = async (data) => {
+    const files = getCloudinaryFiles(data);
+
+    await Promise.all(files.map(deleteCloudinaryFile));
+  };
+
+  const processFiles = async (data, files, assetId) => {
+    const result = { ...data };
+
+    if (!files?.length) {
+      return result;
+    }
+
+    const groupedFiles = {};
+
+    for (const file of files) {
+      if (!groupedFiles[file.fieldname]) {
+        groupedFiles[file.fieldname] = [];
+      }
+
+      groupedFiles[file.fieldname].push(file);
+    }
+
+    for (const [fieldName, fieldFiles] of Object.entries(groupedFiles)) {
+      const uploadedFiles = await Promise.all(
+        fieldFiles.map((file) => uploadFile(file, assetId)),
+      );
+
+      result[fieldName] =
+        uploadedFiles.length === 1 ? uploadedFiles[0] : uploadedFiles;
+    }
+
+    return result;
+  };
+
+  // ==========================================================
+  // GET ALL ACCESSIBLE ASSETS
+  // ==========================================================
+
+  router.get("/data", optionalAuthenticate, async (req, res) => {
+    try {
+      const requester = getRequester(req);
+
+      // ============================================================
+      // HELPERS
+      // ============================================================
+
+      const createQueryError = (message) => {
+        const error = new Error(message);
+        error.statusCode = 400;
+        return error;
+      };
+
+      const parseQueryObject = (value, defaultValue = {}) => {
+        if (value === undefined || value === null || value === "") {
+          return defaultValue;
         }
 
-        return email.toLowerCase().trim() || null;
-    };
-
-    /**
-     * Parse JSON safely.
-     */
-    const parseJSON = (value, fallback = null) => {
-        if (typeof value !== "string") {
-            return value;
+        if (typeof value === "object" && !Array.isArray(value)) {
+          return value;
         }
 
-        try {
-            return JSON.parse(value);
-        } catch {
-            return fallback;
-        }
-    };
+        if (typeof value === "string") {
+          try {
+            const parsed = JSON.parse(value);
 
-    /**
-     * Parse the frontend's complete payload.
-     *
-     * Expected:
-     *
-     * {
-     *     ownerEmail,
-     *     ownerId,
-     *     type,
-     *     businessType,
-     *     access,
-     *     createdAt,
-     *     updatedAt,
-     *     data: {
-     *         ...
-     *     }
-     * }
-     */
-    const parseAssetPayload = (value) => {
-        let payload = parseJSON(value, null);
-
-        if (
-            !payload ||
-            typeof payload !== "object" ||
-            Array.isArray(payload)
-        ) {
-            return null;
-        }
-
-        return payload;
-    };
-
-    /**
-     * Normalize access array.
-     */
-    const normalizeAccess = (access) => {
-        access = parseJSON(access, access);
-
-        if (!Array.isArray(access)) {
-            return [];
-        }
-
-        return access
-            .map((item) => ({
-                email: normalizeEmail(
-                    item?.email
-                ),
-                role:
-                    item?.role ||
-                    "viewer",
-            }))
-            .filter(
-                (item) => item.email
-            );
-    };
-
-    // ============================================================
-    // CLOUDINARY
-    // ============================================================
-
-    /**
-     * Upload one file to Cloudinary.
-     *
-     * The returned object is stored directly inside asset.data.
-     */
-    const uploadFile = async (
-        file,
-        assetId
-    ) => {
-        const base64 =
-            file.buffer.toString("base64");
-
-        const dataUri =
-            `data:${file.mimetype};base64,${base64}`;
-
-        const result =
-            await cloudinary.uploader.upload(
-                dataUri,
-                {
-                    folder:
-                        `universalAssets/${assetId}`,
-                    resource_type: "auto",
-                }
-            );
-
-        return {
-            provider: "cloudinary",
-            url: result.secure_url,
-            publicId: result.public_id,
-            resourceType:
-                result.resource_type,
-            format:
-                result.format || null,
-            width:
-                result.width || null,
-            height:
-                result.height || null,
-        };
-    };
-
-    /**
-     * Recursively find Cloudinary files.
-     */
-    const getCloudinaryFiles = (
-        value,
-        results = []
-    ) => {
-        if (
-            !value ||
-            typeof value !== "object"
-        ) {
-            return results;
-        }
-
-        // Array
-        if (Array.isArray(value)) {
-            value.forEach((item) => {
-                getCloudinaryFiles(
-                    item,
-                    results
-                );
-            });
-
-            return results;
-        }
-
-        // Cloudinary object
-        if (
-            value.provider === "cloudinary" &&
-            value.publicId
-        ) {
-            results.push(value);
-        }
-
-        // Nested objects
-        Object.values(value).forEach(
-            (child) => {
-                if (
-                    child &&
-                    typeof child === "object"
-                ) {
-                    getCloudinaryFiles(
-                        child,
-                        results
-                    );
-                }
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              !Array.isArray(parsed)
+            ) {
+              return parsed;
             }
+          } catch {
+            throw createQueryError("Invalid JSON query parameter.");
+          }
+        }
+
+        throw createQueryError("Invalid query parameter format.");
+      };
+
+      const isSafeFieldPath = (field) => {
+        if (typeof field !== "string" || field.length > 150) {
+          return false;
+        }
+
+        const parts = field.split(".");
+
+        return parts.every(
+          (part) =>
+            part &&
+            !part.startsWith("$") &&
+            !["__proto__", "constructor", "prototype"].includes(part),
+        );
+      };
+
+      const escapeRegex = (value) =>
+        value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const isScalar = (value) =>
+        value === null ||
+        ["string", "number", "boolean"].includes(typeof value);
+
+      const parsePositiveInteger = (
+        value,
+        fallback,
+        maximum = Number.MAX_SAFE_INTEGER,
+      ) => {
+        if (value === undefined || value === null || value === "") {
+          return fallback;
+        }
+
+        const parsed = Number(value);
+
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum) {
+          throw createQueryError("Invalid pagination value.");
+        }
+
+        return parsed;
+      };
+
+      // ============================================================
+      // BASE QUERY
+      // ============================================================
+
+      const andConditions = [];
+
+      const type =
+        typeof req.query.type === "string" ? req.query.type.trim() : null;
+
+      if (type && type !== "all") {
+        andConditions.push({ type });
+      }
+
+      // Legacy category and status support.
+      if (req.query.category !== undefined) {
+        andConditions.push({
+          "data.category": req.query.category,
+        });
+      }
+
+      if (req.query.status !== undefined) {
+        andConditions.push({
+          "data.status": req.query.status,
+        });
+      }
+
+      // ============================================================
+      // ADVANCED FILTERS
+      //
+      // Example:
+      // filters={
+      //   "data.status":"active",
+      //   "data.capacity":{"gte":10},
+      //   "data.batchId":"batch_123"
+      // }
+      // ============================================================
+
+      const filters = parseQueryObject(req.query.filters);
+
+      const allowedOperators = [
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "in",
+        "nin",
+        "contains",
+        "startsWith",
+        "exists",
+      ];
+
+      for (const [field, value] of Object.entries(filters)) {
+        if (
+          !isSafeFieldPath(field) ||
+          !(field.startsWith("data.") || field === "businessType")
+        ) {
+          throw createQueryError(`Invalid filter field: ${field}`);
+        }
+
+        // Exact match.
+        if (isScalar(value)) {
+          andConditions.push({
+            [field]: value,
+          });
+
+          continue;
+        }
+
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw createQueryError(`Invalid filter value for: ${field}`);
+        }
+
+        const entries = Object.entries(value);
+
+        if (
+          entries.length === 0 ||
+          entries.some(([operator]) => !allowedOperators.includes(operator))
+        ) {
+          throw createQueryError(`Unsupported filter operator for: ${field}`);
+        }
+
+        const condition = {};
+
+        for (const [operator, operand] of entries) {
+          switch (operator) {
+            case "eq":
+            case "ne":
+            case "gt":
+            case "gte":
+            case "lt":
+            case "lte": {
+              if (!isScalar(operand)) {
+                throw createQueryError(
+                  `Invalid ${operator} value for: ${field}`,
+                );
+              }
+
+              const mongoOperator = {
+                eq: "$eq",
+                ne: "$ne",
+                gt: "$gt",
+                gte: "$gte",
+                lt: "$lt",
+                lte: "$lte",
+              }[operator];
+
+              condition[mongoOperator] = operand;
+              break;
+            }
+
+            case "in":
+            case "nin": {
+              if (
+                !Array.isArray(operand) ||
+                operand.length > 100 ||
+                operand.some((item) => !isScalar(item))
+              ) {
+                throw createQueryError(
+                  `Invalid ${operator} filter for: ${field}`,
+                );
+              }
+
+              condition[operator === "in" ? "$in" : "$nin"] = operand;
+
+              break;
+            }
+
+            case "contains":
+            case "startsWith": {
+              if (
+                typeof operand !== "string" ||
+                operand.length > 200 ||
+                Object.keys(condition).some((key) =>
+                  ["$regex", "$options"].includes(key),
+                )
+              ) {
+                throw createQueryError(`Invalid text filter for: ${field}`);
+              }
+
+              condition.$regex =
+                operator === "startsWith"
+                  ? `^${escapeRegex(operand)}`
+                  : escapeRegex(operand);
+
+              condition.$options = "i";
+              break;
+            }
+
+            case "exists": {
+              if (typeof operand !== "boolean") {
+                throw createQueryError(`Invalid exists filter for: ${field}`);
+              }
+
+              condition.$exists = operand;
+              break;
+            }
+          }
+        }
+
+        andConditions.push({
+          [field]: condition,
+        });
+      }
+
+      const mongoQuery =
+        andConditions.length > 0 ? { $and: andConditions } : {};
+
+      // ============================================================
+      // SORTING
+      //
+      // Examples:
+      // sort={"createdAt":-1}
+      // sort={"data.title":"asc"}
+      // ============================================================
+
+      const requestedSort = parseQueryObject(req.query.sort, {});
+
+      // Empty sort object should still use the default order.
+      const sortOptions = {};
+
+      if (Object.keys(requestedSort).length === 0) {
+        sortOptions.createdAt = -1;
+      } else {
+        for (const [field, direction] of Object.entries(requestedSort)) {
+          if (
+            !isSafeFieldPath(field) ||
+            !(
+              field === "createdAt" ||
+              field === "updatedAt" ||
+              field === "type" ||
+              field === "businessType" ||
+              field.startsWith("data.")
+            )
+          ) {
+            throw createQueryError(`Invalid sort field: ${field}`);
+          }
+
+          const normalizedDirection =
+            direction === "asc" ? 1 : direction === "desc" ? -1 : direction;
+
+          if (![1, -1].includes(normalizedDirection)) {
+            throw createQueryError(`Invalid sort direction for: ${field}`);
+          }
+
+          sortOptions[field] = normalizedDirection;
+        }
+      }
+
+      // ============================================================
+      // PAGINATION CONFIGURATION
+      // ============================================================
+
+      const paginationConfig = parseQueryObject(req.query.pagination, {});
+
+      const paginationRequested =
+        Object.keys(paginationConfig).length > 0 ||
+        req.query.page !== undefined ||
+        req.query.limit !== undefined;
+
+      let page = 1;
+      let limit = 20;
+
+      if (paginationRequested) {
+        page = parsePositiveInteger(
+          req.query.page ?? paginationConfig.page,
+          1,
+          1000000000,
         );
 
-        return results;
-    };
+        limit = parsePositiveInteger(
+          req.query.limit ?? paginationConfig.limit,
+          20,
+          1000,
+        );
+      }
 
-    /**
-     * Delete one Cloudinary file.
-     */
-    const deleteCloudinaryFile =
-        async (file) => {
-            if (!file?.publicId) {
-                return;
-            }
+      // ============================================================
+      // FETCH ASSETS
+      //
+      // Keep canReadAsset() as the final permission check.
+      // ============================================================
 
-            try {
-                await cloudinary.uploader.destroy(
-                    file.publicId,
-                    {
-                        resource_type:
-                            file.resourceType ||
-                            "image",
-                    }
-                );
-            } catch (error) {
-                console.error(
-                    "Cloudinary delete failed:",
-                    file.publicId,
-                    error.message
-                );
-            }
-        };
+      const allAssets = await assetsCollection
+        .find(mongoQuery)
+        .sort(sortOptions)
+        .toArray();
 
-    /**
-     * Delete every Cloudinary file
-     * referenced inside a value.
-     */
-    const deleteCloudinaryFiles =
-        async (data) => {
-            const files =
-                getCloudinaryFiles(data);
+      const accessibleAssets = allAssets.filter((asset) =>
+        canReadAsset(asset, requester),
+      );
 
-            await Promise.all(
-                files.map(
-                    deleteCloudinaryFile
-                )
-            );
-        };
+      // ============================================================
+      // LEGACY RESPONSE
+      //
+      // Existing pages receive an array when pagination is not
+      // explicitly requested.
+      // ============================================================
 
-    // ============================================================
-    // PROCESS UPLOADED FILES
-    // ============================================================
+      if (!paginationRequested) {
+        return res.json(accessibleAssets);
+      }
 
-    /**
-     * Upload all multipart files and place
-     * their Cloudinary information into asset.data.
-     *
-     * One file:
-     *
-     * profileImage: {
-     *     provider: "cloudinary",
-     *     ...
-     * }
-     *
-     * Multiple files:
-     *
-     * images: [
-     *     {...},
-     *     {...}
-     * ]
-     */
-    const processFiles = async (
-        data,
-        files,
-        assetId
-    ) => {
-        const result = {
-            ...data,
-        };
+      // ============================================================
+      // PAGINATED RESPONSE
+      // ============================================================
 
-        if (!files?.length) {
-            return result;
-        }
+      const totalItems = accessibleAssets.length;
+      const totalPages = Math.ceil(totalItems / limit);
 
-        const groupedFiles = {};
+      const startIndex = (page - 1) * limit;
 
-        // --------------------------------------------------------
-        // Group files by field name
-        // --------------------------------------------------------
+      const items = accessibleAssets.slice(startIndex, startIndex + limit);
 
-        for (const file of files) {
-            if (
-                !groupedFiles[
-                file.fieldname
-                ]
-            ) {
-                groupedFiles[
-                    file.fieldname
-                ] = [];
-            }
+      return res.json({
+        items,
+        pagination: {
+          page,
+          limit,
+          totalItems,
+          totalPages,
+          hasNextPage: page < totalPages,
+          hasPreviousPage: page > 1,
+        },
+      });
+    } catch (error) {
+      console.error("GET ASSETS ERROR:", error);
 
-            groupedFiles[
-                file.fieldname
-            ].push(file);
-        }
-
-        // --------------------------------------------------------
-        // Upload every group
-        // --------------------------------------------------------
-
-        for (const [
-            fieldName,
-            fieldFiles,
-        ] of Object.entries(
-            groupedFiles
-        )) {
-            const uploadedFiles =
-                await Promise.all(
-                    fieldFiles.map(
-                        (file) =>
-                            uploadFile(
-                                file,
-                                assetId
-                            )
-                    )
-                );
-
-            result[fieldName] =
-                uploadedFiles.length === 1
-                    ? uploadedFiles[0]
-                    : uploadedFiles;
-        }
-
-        return result;
-    };
-
-    // ============================================================
-    // GET ALL - DEV
-    // ============================================================
-
-    router.get(
-        "/devdata",
-        async (req, res) => {
-            try {
-                const data =
-                    await assetsCollection
-                        .find({})
-                        .toArray();
-
-                res.json(data);
-            } catch (error) {
-                console.error(
-                    "Get dev data failed:",
-                    error
-                );
-
-                res.status(500).json({
-                    error:
-                        "Failed to fetch dev data.",
-                });
-            }
-        }
-    );
-
-    // ============================================================
-    // GET ALL ACCESSIBLE ASSETS
-    // ============================================================
-
-router.get(
-    "/data",
-    async (req, res) => {
-        console.group("check", req.query);
-
-        try {
-            const email =
-                normalizeEmail(
-                    req.query.email
-                );
-
-            const type =
-                req.query.type
-                    ?.trim() || null;
-
-            const query = {};
-
-            if (type && type !== "all") {
-                query.type = type;
-            }
-
-            const assets =
-                await assetsCollection
-                    .find(query)
-                    .toArray();
-
-            const data =
-                assets.filter((asset) => {
-
-                    const access =
-                        asset.access || [];
-
-                    return access.some(
-                        (item) => {
-
-                            const accessEmail =
-                                normalizeEmail(
-                                    item.email
-                                );
-
-                            const role =
-                                item.role
-                                    ?.trim()
-                                    .toLowerCase();
-
-                            // Public
-                            if (
-                                accessEmail ===
-                                    "anyone" &&
-                                role === "anyone"
-                            ) {
-                                return true;
-                            }
-
-                            // Any logged-in user
-                            if (
-                                accessEmail ===
-                                    "user" &&
-                                role === "user"
-                            ) {
-                                return !!email;
-                            }
-
-                            // Specific user
-                            if (
-                                email &&
-                                accessEmail ===
-                                    email
-                            ) {
-                                return true;
-                            }
-
-                            return false;
-                        }
-                    );
-                });
-
-            console.group(
-                "check response",
-                data
-            );
-
-            res.json(data);
-
-        } catch (error) {
-
-            console.error(
-                "Get assets failed:",
-                error
-            );
-
-            res.status(500).json({
-                error:
-                    "Failed to fetch assets.",
-            });
-        }
+      return res.status(error.statusCode || 500).json({
+        message:
+          error.statusCode === 400
+            ? error.message
+            : "Failed to retrieve assets.",
+        error: error.message,
+      });
     }
-);
+  });
 
-    // ============================================================
-    // GET ONE
-    // ============================================================
+  // ==========================================================
+  // GET ONE ASSET
+  // ==========================================================
 
-    router.get(
-        "/data/:id",
-        async (req, res) => {
-            try {
-                const asset =
-                    await assetsCollection.findOne(
-                        buildIdQuery(
-                            req.params.id
-                        )
-                    );
+  router.get("/data/:id", optionalAuthenticate, async (req, res) => {
+    try {
+      const requester = getRequester(req);
 
-                if (!asset) {
-                    return res.status(404).json({
-                        error:
-                            "Asset not found.",
-                    });
-                }
+      const asset = await assetsCollection.findOne(buildIdQuery(req.params.id));
 
-                const email =
-                    normalizeEmail(
-                        req.query.email
-                    );
+      if (!asset) {
+        return res.status(404).json({
+          error: "Asset not found.",
+        });
+      }
 
-                if (!email) {
-                    return res.status(403).json({
-                        error:
-                            "Email is required.",
-                    });
-                }
+      if (!canReadAsset(asset, requester)) {
+        return res.status(403).json({
+          error: "You do not have access to this asset.",
+        });
+      }
 
-                const hasAccess =
-                    Array.isArray(
-                        asset.access
-                    ) &&
-                    asset.access.some(
-                        (item) =>
-                            normalizeEmail(
-                                item?.email
-                            ) === email
-                    );
+      return res.json(asset);
+    } catch (error) {
+      console.error("Get asset failed:", error);
 
-                if (!hasAccess) {
-                    return res.status(403).json({
-                        error:
-                            "You do not have access to this asset.",
-                    });
-                }
+      return res.status(500).json({
+        error: "Failed to fetch asset.",
+      });
+    }
+  });
 
-                res.json(asset);
-            } catch (error) {
-                console.error(
-                    "Get asset failed:",
-                    error
-                );
+  // ==========================================================
+  // CREATE ASSET
+  // ==========================================================
 
-                res.status(500).json({
-                    error:
-                        "Failed to fetch asset.",
-                });
-            }
+  router.post("/data", authenticate, upload.any(), async (req, res) => {
+    let processedData = null;
+
+    try {
+      const requester = requireRequester(req, res);
+
+      if (!requester) return;
+
+      const payload = parseAssetPayload(req.body.data);
+
+      if (!payload) {
+        return res.status(400).json({
+          error: "Valid data payload is required.",
+        });
+      }
+
+      const type = String(payload.type || "").trim();
+
+      if (!type) {
+        return res.status(400).json({
+          error: "Asset type is required.",
+        });
+      }
+
+      // Never accept ownership from the frontend.
+      const ownerId = requester.uid;
+      const ownerEmail = requester.email;
+
+      const businessType = payload.businessType || null;
+
+      let access = normalizeAccess(payload.access);
+
+      // Personal profiles are always private.
+      if (type === "user_profile") {
+        await ensureProfileIndex();
+
+        access = ownerEmail ? [{ email: ownerEmail, role: "owner" }] : [];
+      }
+
+      let assetData = payload.data;
+
+      if (
+        !assetData ||
+        typeof assetData !== "object" ||
+        Array.isArray(assetData)
+      ) {
+        assetData = {};
+      }
+
+      const assetId = `asset_${randomUUID()}`;
+
+      processedData = await processFiles(assetData, req.files || [], assetId);
+
+      const now = new Date().toISOString();
+
+      const asset = {
+        id: assetId,
+        type,
+        ownerId,
+        ownerEmail,
+        businessType,
+        access,
+        data: processedData,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await assetsCollection.insertOne(asset);
+
+      return res.status(201).json(asset);
+    } catch (error) {
+      if (processedData) {
+        await deleteCloudinaryFiles(processedData);
+      }
+
+      if (error.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          error: "You already have a personal profile.",
+          code: "PROFILE_ALREADY_EXISTS",
+        });
+      }
+
+      console.error("Create asset failed:", error);
+
+      return res.status(500).json({
+        error: "Failed to create asset.",
+      });
+    }
+  });
+
+  // ==========================================================
+  // UPDATE ASSET
+  // ==========================================================
+
+  router.patch("/data/:id", authenticate, upload.any(), async (req, res) => {
+    let newlyProcessedData = null;
+
+    try {
+      const requester = requireRequester(req, res);
+
+      if (!requester) return;
+
+      const query = buildIdQuery(req.params.id);
+
+      const asset = await assetsCollection.findOne(query);
+
+      if (!asset) {
+        return res.status(404).json({
+          error: "Asset not found.",
+        });
+      }
+
+      if (!canWriteAsset(asset, requester)) {
+        return res.status(403).json({
+          error: "You do not have permission to modify this asset.",
+        });
+      }
+
+      const payload = parseAssetPayload(req.body.data);
+
+      if (!payload) {
+        return res.status(400).json({
+          error: "Valid data payload is required.",
+        });
+      }
+
+      // Prevent ownership or type changes.
+      if (payload.type !== undefined && payload.type !== asset.type) {
+        return res.status(400).json({
+          error: "Asset type cannot be changed.",
+        });
+      }
+
+      if (payload.ownerId !== undefined && payload.ownerId !== asset.ownerId) {
+        return res.status(400).json({
+          error: "Asset owner cannot be changed.",
+        });
+      }
+
+      let assetData = payload.data;
+
+      if (
+        !assetData ||
+        typeof assetData !== "object" ||
+        Array.isArray(assetData)
+      ) {
+        return res.status(400).json({
+          error: "A valid data object is required.",
+        });
+      }
+
+      const assetId = asset.id || req.params.id;
+
+      newlyProcessedData = await processFiles(
+        assetData,
+        req.files || [],
+        assetId,
+      );
+
+      const access =
+        asset.type === "user_profile"
+          ? requester.email
+            ? [{ email: requester.email, role: "owner" }]
+            : []
+          : payload.access !== undefined
+            ? normalizeAccess(payload.access)
+            : asset.access || [];
+
+      const updatedAssetFields = {
+        businessType:
+          payload.businessType !== undefined
+            ? payload.businessType
+            : asset.businessType || null,
+
+        access,
+
+        data: newlyProcessedData,
+
+        updatedAt: new Date().toISOString(),
+      };
+
+      await assetsCollection.updateOne(query, {
+        $set: updatedAssetFields,
+      });
+
+      const updatedAsset = await assetsCollection.findOne(query);
+
+      // Delete old files only after successful DB update.
+      const oldFiles = getCloudinaryFiles(asset.data);
+
+      const newFiles = getCloudinaryFiles(newlyProcessedData);
+
+      const newPublicIds = new Set(
+        newFiles.map((file) => file.publicId).filter(Boolean),
+      );
+
+      const filesToDelete = oldFiles.filter(
+        (file) => file.publicId && !newPublicIds.has(file.publicId),
+      );
+
+      await Promise.all(filesToDelete.map(deleteCloudinaryFile));
+
+      return res.json(updatedAsset);
+    } catch (error) {
+      // Clean up newly uploaded files if the update failed.
+      if (newlyProcessedData) {
+        try {
+          const existingAsset = await assetsCollection.findOne(
+            buildIdQuery(req.params.id),
+          );
+
+          const existingIds = new Set(
+            getCloudinaryFiles(existingAsset?.data).map(
+              (file) => file.publicId,
+            ),
+          );
+
+          const uploadedFiles = getCloudinaryFiles(newlyProcessedData);
+
+          await Promise.all(
+            uploadedFiles
+              .filter(
+                (file) => file.publicId && !existingIds.has(file.publicId),
+              )
+              .map(deleteCloudinaryFile),
+          );
+        } catch (cleanupError) {
+          console.error("Cloudinary cleanup failed:", cleanupError);
         }
-    );
-
-    // ============================================================
-    // CREATE
-    // ============================================================
-
-    /**
-     * Frontend sends:
-     *
-     * FormData
-     *
-     * data = {
-     *     ownerEmail,
-     *     ownerId,
-     *     type,
-     *     businessType,
-     *     access,
-     *     createdAt,
-     *     updatedAt,
-     *     data: {
-     *         name,
-     *         profileImage,
-     *         ...
-     *     }
-     * }
-     *
-     * Plus actual uploaded files.
-     */
-    router.post(
-        "/data",
-        upload.any(),
-        async (req, res) => {
-            try {
-                // ------------------------------------------------
-                // Parse complete frontend payload
-                // ------------------------------------------------
-
-                const payload =
-                    parseAssetPayload(
-                        req.body.data
-                    );
-
-                if (!payload) {
-                    return res.status(400).json({
-                        error:
-                            "Valid data payload is required.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Extract metadata
-                // ------------------------------------------------
-
-                const type =
-                    payload.type;
-
-                const ownerId =
-                    payload.ownerId;
-
-                const ownerEmail =
-                    normalizeEmail(
-                        payload.ownerEmail
-                    );
-
-                const businessType =
-                    payload.businessType ||
-                    null;
-
-                // ------------------------------------------------
-                // Validate required fields
-                // ------------------------------------------------
-
-                if (!type) {
-                    return res.status(400).json({
-                        error:
-                            "Asset type is required.",
-                    });
-                }
-
-                if (!ownerId) {
-                    return res.status(400).json({
-                        error:
-                            "ownerId is required.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Parse access
-                // ------------------------------------------------
-
-                const access =
-                    normalizeAccess(
-                        payload.access
-                    );
-
-                // ------------------------------------------------
-                // Extract actual asset data
-                // ------------------------------------------------
-
-                let assetData =
-                    payload.data;
-
-                if (
-                    !assetData ||
-                    typeof assetData !==
-                    "object" ||
-                    Array.isArray(assetData)
-                ) {
-                    assetData = {};
-                }
-
-                // ------------------------------------------------
-                // Generate asset ID
-                // ------------------------------------------------
-
-                const assetId =
-                    `asset_${randomUUID()}`;
-
-                // ------------------------------------------------
-                // Upload files
-                // ------------------------------------------------
-
-                const processedData =
-                    await processFiles(
-                        assetData,
-                        req.files || [],
-                        assetId
-                    );
-
-                // ------------------------------------------------
-                // Create asset
-                // ------------------------------------------------
-
-                const now =
-                    new Date().toISOString();
-
-                const asset = {
-                    id: assetId,
-
-                    type,
-
-                    ownerId,
-
-                    ownerEmail,
-
-                    businessType,
-
-                    access,
-
-                    data: processedData,
-
-                    createdAt:
-                        payload.createdAt ||
-                        now,
-
-                    updatedAt:
-                        payload.updatedAt ||
-                        now,
-                };
-
-                // ------------------------------------------------
-                // Save
-                // ------------------------------------------------
-
-                await assetsCollection.insertOne(
-                    asset
-                );
-
-                // ------------------------------------------------
-                // Response
-                // ------------------------------------------------
-
-                res.status(201).json(
-                    asset
-                );
-            } catch (error) {
-                console.error(
-                    "Create asset failed:",
-                    error
-                );
-
-                res.status(500).json({
-                    error:
-                        "Failed to create asset.",
-                });
-            }
-        }
-    );
-
-    // ============================================================
-    // UPDATE
-    // ============================================================
-
-    /**
-     * Update an asset.
-     *
-     * The frontend sends the same payload structure
-     * as CREATE.
-     *
-     * Metadata is updated.
-     * New files are uploaded.
-     * Removed Cloudinary files are deleted.
-     */
-    router.patch(
-        "/data/:id",
-        upload.any(),
-        async (req, res) => {
-            try {
-                const query =
-                    buildIdQuery(
-                        req.params.id
-                    );
-
-                // ------------------------------------------------
-                // Find existing asset
-                // ------------------------------------------------
-
-                const asset =
-                    await assetsCollection.findOne(
-                        query
-                    );
-
-                if (!asset) {
-                    return res.status(404).json({
-                        error:
-                            "Asset not found.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Parse complete frontend payload
-                // ------------------------------------------------
-
-                const payload =
-                    parseAssetPayload(
-                        req.body.data
-                    );
-
-                if (!payload) {
-                    return res.status(400).json({
-                        error:
-                            "Valid data payload is required.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Extract metadata
-                // ------------------------------------------------
-
-                const type =
-                    payload.type ??
-                    asset.type;
-
-                const ownerId =
-                    payload.ownerId ??
-                    asset.ownerId;
-
-                const ownerEmail =
-                    payload.ownerEmail !==
-                        undefined
-                        ? normalizeEmail(
-                            payload.ownerEmail
-                        )
-                        : asset.ownerEmail;
-
-                const businessType =
-                    payload.businessType ??
-                    asset.businessType ??
-                    null;
-
-                const access =
-                    payload.access !==
-                        undefined
-                        ? normalizeAccess(
-                            payload.access
-                        )
-                        : asset.access || [];
-
-                // ------------------------------------------------
-                // Validate required fields
-                // ------------------------------------------------
-
-                if (!type) {
-                    return res.status(400).json({
-                        error:
-                            "Asset type is required.",
-                    });
-                }
-
-                if (!ownerId) {
-                    return res.status(400).json({
-                        error:
-                            "ownerId is required.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Extract actual asset data
-                // ------------------------------------------------
-
-                let assetData =
-                    payload.data;
-
-                if (
-                    !assetData ||
-                    typeof assetData !==
-                    "object" ||
-                    Array.isArray(assetData)
-                ) {
-                    return res.status(400).json({
-                        error:
-                            "data object is required.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Process new files
-                // ------------------------------------------------
-
-                const assetId =
-                    asset.id ||
-                    req.params.id;
-
-                const processedData =
-                    await processFiles(
-                        assetData,
-                        req.files || [],
-                        assetId
-                    );
-
-                // ------------------------------------------------
-                // Find old Cloudinary files
-                // ------------------------------------------------
-
-                const oldFiles =
-                    getCloudinaryFiles(
-                        asset.data
-                    );
-
-                // ------------------------------------------------
-                // Find Cloudinary files that
-                // remain in new data
-                // ------------------------------------------------
-
-                const newFiles =
-                    getCloudinaryFiles(
-                        processedData
-                    );
-
-                const newPublicIds =
-                    new Set(
-                        newFiles
-                            .map(
-                                (file) =>
-                                    file.publicId
-                            )
-                            .filter(Boolean)
-                    );
-
-                // ------------------------------------------------
-                // Delete removed Cloudinary files
-                // ------------------------------------------------
-
-                const filesToDelete =
-                    oldFiles.filter(
-                        (file) =>
-                            file.publicId &&
-                            !newPublicIds.has(
-                                file.publicId
-                            )
-                    );
-
-                await Promise.all(
-                    filesToDelete.map(
-                        deleteCloudinaryFile
-                    )
-                );
-
-                // ------------------------------------------------
-                // Update MongoDB
-                // ------------------------------------------------
-
-                const now =
-                    new Date().toISOString();
-
-                await assetsCollection.updateOne(
-                    query,
-                    {
-                        $set: {
-                            type,
-                            ownerId,
-                            ownerEmail,
-                            businessType,
-                            access,
-                            data:
-                                processedData,
-                            updatedAt: now,
-                        },
-                    }
-                );
-
-                // ------------------------------------------------
-                // Return updated asset
-                // ------------------------------------------------
-
-                const updatedAsset =
-                    await assetsCollection.findOne(
-                        query
-                    );
-
-                res.json(
-                    updatedAsset
-                );
-            } catch (error) {
-                console.error(
-                    "Update asset failed:",
-                    error
-                );
-
-                res.status(500).json({
-                    error:
-                        "Failed to update asset.",
-                });
-            }
-        }
-    );
-
-    // ============================================================
-    // DELETE
-    // ============================================================
-
-    /**
-     * Delete an asset.
-     *
-     * 1. Find MongoDB asset
-     * 2. Find Cloudinary files inside asset.data
-     * 3. Delete Cloudinary files
-     * 4. Delete MongoDB document
-     */
-    router.delete(
-        "/data/:id",
-        async (req, res) => {
-            try {
-                const query =
-                    buildIdQuery(
-                        req.params.id
-                    );
-
-                // ------------------------------------------------
-                // Find asset
-                // ------------------------------------------------
-
-                const asset =
-                    await assetsCollection.findOne(
-                        query
-                    );
-
-                if (!asset) {
-                    return res.status(404).json({
-                        error:
-                            "Asset not found.",
-                    });
-                }
-
-                // ------------------------------------------------
-                // Delete Cloudinary files
-                // ------------------------------------------------
-
-                await deleteCloudinaryFiles(
-                    asset.data
-                );
-
-                // ------------------------------------------------
-                // Delete MongoDB document
-                // ------------------------------------------------
-
-                await assetsCollection.deleteOne(
-                    query
-                );
-
-                // ------------------------------------------------
-                // Response
-                // ------------------------------------------------
-
-                res.json({
-                    success: true,
-                    id:
-                        asset.id ||
-                        req.params.id,
-                });
-            } catch (error) {
-                console.error(
-                    "Delete asset failed:",
-                    error
-                );
-
-                res.status(500).json({
-                    error:
-                        "Failed to delete asset.",
-                });
-            }
-        }
-    );
-
-    // ============================================================
-    // RETURN ROUTER
-    // ============================================================
-
-    return router;
+      }
+
+      console.error("Update asset failed:", error);
+
+      return res.status(500).json({
+        error: "Failed to update asset.",
+      });
+    }
+  });
+
+  // ==========================================================
+  // DELETE ASSET
+  // ==========================================================
+
+  router.delete("/data/:id", authenticate, async (req, res) => {
+    try {
+      const requester = requireRequester(req, res);
+
+      if (!requester) return;
+
+      const query = buildIdQuery(req.params.id);
+
+      const asset = await assetsCollection.findOne(query);
+
+      if (!asset) {
+        return res.status(404).json({
+          error: "Asset not found.",
+        });
+      }
+
+      if (!canWriteAsset(asset, requester)) {
+        return res.status(403).json({
+          error: "You do not have permission to delete this asset.",
+        });
+      }
+
+      await assetsCollection.deleteOne(query);
+
+      await deleteCloudinaryFiles(asset.data);
+
+      return res.json({
+        success: true,
+        id: asset.id || req.params.id,
+      });
+    } catch (error) {
+      console.error("Delete asset failed:", error);
+
+      return res.status(500).json({
+        error: "Failed to delete asset.",
+      });
+    }
+  });
+
+  // ==========================================================
+  // DEVELOPMENT DATA - SUPER ADMIN ONLY
+  // ==========================================================
+
+  router.get("/devdata", authenticate, async (req, res) => {
+    try {
+      const requester = requireRequester(req, res);
+
+      if (!requester) return;
+
+      if (!requester.isSuperAdmin) {
+        return res.status(403).json({
+          error: "Super-admin access required.",
+        });
+      }
+
+      const data = await assetsCollection.find({}).toArray();
+
+      return res.json(data);
+    } catch (error) {
+      console.error("Get dev data failed:", error);
+
+      return res.status(500).json({
+        error: "Failed to fetch dev data.",
+      });
+    }
+  });
+
+  return router;
 };
 
 module.exports = createAssetsRouter;
