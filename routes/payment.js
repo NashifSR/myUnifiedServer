@@ -1,4 +1,3 @@
-
 const express = require("express");
 const SSLCommerzPayment = require("sslcommerz-lts");
 const { ObjectId } = require("mongodb");
@@ -77,13 +76,11 @@ const createPaymentRouter = (
   const ownsPayment = (payment, requester) => {
     if (!payment || !requester?.uid) return false;
 
-    // New payments use Firebase UID ownership.
     if (payment.ownerId) {
       return payment.ownerId === requester.uid;
     }
 
-    // Legacy payments without ownerId can be accessed
-    // by the matching verified Firebase email.
+    // Legacy payment ownership using verified Firebase email.
     return (
       !!requester.email &&
       normalizeEmail(
@@ -114,15 +111,58 @@ const createPaymentRouter = (
     );
   };
 
+  // ============================================================
+  // SAFE VALIDATION RESPONSE
+  // Do not store card numbers or the complete gateway response.
+  // ============================================================
+
+  const sanitizeValidationResponse = (response) => {
+    if (!response) return null;
+
+    return {
+      status: response.status || null,
+      tran_id: response.tran_id || null,
+      val_id: response.val_id || null,
+      amount: response.amount || null,
+      currency: response.currency || null,
+      bank_tran_id: response.bank_tran_id || null,
+      tran_date: response.tran_date || null,
+      risk_level: response.risk_level ?? null,
+      risk_title: response.risk_title || null,
+    };
+  };
+
+  // ============================================================
+  // VALIDATE PAYMENT WITH SSLCOMMERZ
+  // ============================================================
+
   const validatePayment = async (payment, gatewayData) => {
+    const val_id = gatewayData?.val_id;
+
+    if (
+      typeof val_id !== "string" ||
+      !val_id.trim()
+    ) {
+      return {
+        valid: false,
+        reason: "Missing SSLCommerz validation ID.",
+      };
+    }
+
     const sslcz = createGateway();
 
-    const validationResponse = await sslcz.validate(
-      gatewayData
-    );
+    // Official SSLCommerz validation flow.
+    const validationResponse = await sslcz.validate({
+      val_id: val_id.trim(),
+    });
 
     const validationStatus = validationResponse?.status;
 
+    const statusValid =
+      validationStatus === "VALID" ||
+      validationStatus === "VALIDATED";
+
+    // Only trust values returned by SSLCommerz validation.
     const validatedAmount = Number(
       validationResponse?.amount
     );
@@ -134,22 +174,20 @@ const createPaymentRouter = (
       Number.isFinite(storedAmount) &&
       Math.abs(validatedAmount - storedAmount) < 0.01;
 
-    const statusValid =
-      validationStatus === "VALID" ||
-      validationStatus === "VALIDATED";
-
     const gatewayTranId =
-      validationResponse?.tran_id ||
-      gatewayData?.tran_id ||
-      null;
+      validationResponse?.tran_id || null;
 
     const transactionMatches =
       gatewayTranId === payment.tran_id;
 
+    const validatedValId =
+      validationResponse?.val_id || null;
+
+    const valIdMatches =
+      validatedValId === val_id.trim();
+
     const gatewayCurrency = (
-      validationResponse?.currency ||
-      gatewayData?.currency ||
-      ""
+      validationResponse?.currency || ""
     )
       .toString()
       .trim()
@@ -170,24 +208,26 @@ const createPaymentRouter = (
         statusValid &&
         amountMatches &&
         transactionMatches &&
+        valIdMatches &&
         currencyMatches,
 
-      validationResponse,
+      validationResponse:
+        sanitizeValidationResponse(validationResponse),
+
       validationStatus,
-      validatedAmount,
-      storedAmount,
       amountMatches,
-      gatewayTranId,
       transactionMatches,
-      gatewayCurrency,
-      storedCurrency,
+      valIdMatches,
       currencyMatches,
     };
   };
 
+  // ============================================================
+  // MARK PAYMENT SUCCESSFUL
+  // ============================================================
+
   const markPaymentSuccessful = async (
     payment,
-    gatewayData,
     validationResponse
   ) => {
     // Never downgrade or overwrite a completed payment.
@@ -205,7 +245,7 @@ const createPaymentRouter = (
 
     const now = new Date();
 
-    await paymentsCollection.updateOne(
+    const result = await paymentsCollection.updateOne(
       {
         tran_id: payment.tran_id,
         status: { $ne: "SUCCESS" },
@@ -216,14 +256,13 @@ const createPaymentRouter = (
           purchaseStatus: "PURCHASED",
 
           val_id:
-            validationResponse?.val_id ||
-            gatewayData?.val_id ||
-            null,
+            validationResponse?.val_id || null,
 
           customerEmail:
-            normalizeEmail(validationResponse?.cus_email) ||
-            payment.customer?.email ||
-            null,
+            normalizeEmail(
+              payment.customerEmail ||
+              payment.customer?.email
+            ),
 
           currency:
             validationResponse?.currency ||
@@ -231,7 +270,6 @@ const createPaymentRouter = (
             "BDT",
 
           validationResponse,
-          gatewayResponse: gatewayData,
 
           paidAt: payment.paidAt || now,
           purchasedAt: payment.purchasedAt || now,
@@ -240,10 +278,17 @@ const createPaymentRouter = (
       }
     );
 
-    console.log(
-      "Purchase recorded:",
-      payment.tran_id
-    );
+    if (result.modifiedCount > 0) {
+      console.log(
+        "Purchase recorded:",
+        payment.tran_id
+      );
+    } else {
+      console.log(
+        "Payment was already updated:",
+        payment.tran_id
+      );
+    }
   };
 
   // ============================================================
@@ -483,9 +528,11 @@ const createPaymentRouter = (
 
             unitAmount: amount,
             quantity: itemQuantity,
-            total: Math.round(
-              amount * itemQuantity * 100
-            ) / 100,
+
+            total:
+              Math.round(
+                amount * itemQuantity * 100
+              ) / 100,
           });
         }
 
@@ -517,8 +564,9 @@ const createPaymentRouter = (
             .substring(2, 8)
             .toUpperCase();
 
-        const cus_name =
-          String(customer?.name || "Customer").substring(0, 50);
+        const cus_name = String(
+          customer?.name || "Customer"
+        ).substring(0, 50);
 
         // Never trust the frontend's customer email.
         const cus_email = requester.email;
@@ -683,7 +731,13 @@ const createPaymentRouter = (
           console.error(
             "Payment validation failed:",
             tran_id,
-            result
+            result.reason || {
+              validationStatus: result.validationStatus,
+              amountMatches: result.amountMatches,
+              transactionMatches: result.transactionMatches,
+              valIdMatches: result.valIdMatches,
+              currencyMatches: result.currencyMatches,
+            }
           );
 
           if (
@@ -702,7 +756,7 @@ const createPaymentRouter = (
                   status: "FAILED",
                   purchaseStatus: "NOT_PURCHASED",
                   validationResponse:
-                    result.validationResponse,
+                    result.validationResponse || null,
                   updatedAt: new Date(),
                 },
               }
@@ -716,7 +770,6 @@ const createPaymentRouter = (
 
         await markPaymentSuccessful(
           payment,
-          req.body,
           result.validationResponse
         );
 
@@ -766,7 +819,7 @@ const createPaymentRouter = (
               $set: {
                 status: "FAILED",
                 purchaseStatus: "NOT_PURCHASED",
-                gatewayResponse: req.body,
+                gatewayStatus: req.body?.status || "FAILED",
                 updatedAt: new Date(),
               },
             }
@@ -816,7 +869,7 @@ const createPaymentRouter = (
               $set: {
                 status: "CANCELLED",
                 purchaseStatus: "NOT_PURCHASED",
-                gatewayResponse: req.body,
+                gatewayStatus: req.body?.status || "CANCELLED",
                 updatedAt: new Date(),
               },
             }
@@ -875,8 +928,12 @@ const createPaymentRouter = (
         if (result.valid) {
           await markPaymentSuccessful(
             payment,
-            req.body,
             result.validationResponse
+          );
+        } else {
+          console.warn(
+            "IPN validation did not pass:",
+            tran_id
           );
         }
 
