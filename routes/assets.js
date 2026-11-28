@@ -236,6 +236,66 @@ const createAssetsRouter = (
     );
   };
 
+  // Only the real owner (or the super admin) may change who has
+  // access to an asset. Editors can change content, not sharing.
+  const canManageAccess = (asset, requester) => {
+    if (requester.isSuperAdmin) return true;
+
+    if (!!requester.uid && asset.ownerId === requester.uid) return true;
+
+    return (
+      !!requester.email &&
+      normalizeEmail(asset.ownerEmail) === requester.email
+    );
+  };
+
+  // ==========================================================
+  // BUSINESS PROFILE LINK (resolved by the server)
+  // ==========================================================
+
+  const resolveBusinessProfileId = async (type, data, requester) => {
+    // Business profiles are never linked to themselves.
+    if (type === "isp_business_profile") return;
+
+    // 1) Prefer the requester's own business profile.
+    const ownProfile = await assetsCollection.findOne(
+      {
+        type: "isp_business_profile",
+        ownerId: requester.uid,
+      },
+      { sort: { createdAt: -1 } },
+    );
+
+    if (ownProfile) {
+      data.businessProfileId = ownProfile.id || String(ownProfile._id);
+      return;
+    }
+
+    // 2) Otherwise accept a client-supplied id only if it points to
+    //    a business profile the requester is allowed to read.
+    const suppliedId = data.businessProfileId;
+
+    if (typeof suppliedId !== "string" || !suppliedId.trim()) {
+      delete data.businessProfileId;
+      return;
+    }
+
+    const suppliedProfile = await assetsCollection.findOne(
+      buildIdQuery(suppliedId.trim()),
+    );
+
+    if (
+      suppliedProfile &&
+      suppliedProfile.type === "isp_business_profile" &&
+      canReadAsset(suppliedProfile, requester)
+    ) {
+      data.businessProfileId =
+        suppliedProfile.id || String(suppliedProfile._id);
+    } else {
+      delete data.businessProfileId;
+    }
+  };
+
   // ==========================================================
   // CLOUDINARY HELPERS
   // ==========================================================
@@ -289,6 +349,17 @@ const createAssetsRouter = (
     return results;
   };
 
+  // Only files stored inside THIS asset's Cloudinary folder are
+  // ever deleted. Forged publicIds pointing elsewhere are ignored.
+  const isFileOfAsset = (file, assetId) =>
+    typeof file?.publicId === "string" &&
+    typeof assetId === "string" &&
+    assetId.length > 0 &&
+    file.publicId.startsWith(`universalAssets/${assetId}/`);
+
+  const getAssetCloudinaryFiles = (data, assetId) =>
+    getCloudinaryFiles(data).filter((file) => isFileOfAsset(file, assetId));
+
   const deleteCloudinaryFile = async (file) => {
     if (!file?.publicId || !cloudinary?.uploader) {
       return;
@@ -307,8 +378,8 @@ const createAssetsRouter = (
     }
   };
 
-  const deleteCloudinaryFiles = async (data) => {
-    const files = getCloudinaryFiles(data);
+  const deleteCloudinaryFiles = async (data, assetId) => {
+    const files = getAssetCloudinaryFiles(data, assetId);
 
     await Promise.all(files.map(deleteCloudinaryFile));
   };
@@ -442,13 +513,22 @@ const createAssetsRouter = (
       }
 
       // Legacy category and status support.
+      // Must be plain strings (blocks ?category[$ne]=x style injection).
       if (req.query.category !== undefined) {
+        if (typeof req.query.category !== "string") {
+          throw createQueryError("Invalid category value.");
+        }
+
         andConditions.push({
           "data.category": req.query.category,
         });
       }
 
       if (req.query.status !== undefined) {
+        if (typeof req.query.status !== "string") {
+          throw createQueryError("Invalid status value.");
+        }
+
         andConditions.push({
           "data.status": req.query.status,
         });
@@ -717,12 +797,12 @@ const createAssetsRouter = (
     } catch (error) {
       console.error("GET ASSETS ERROR:", error);
 
+      const isQueryError = error.statusCode === 400;
+
       return res.status(error.statusCode || 500).json({
-        message:
-          error.statusCode === 400
-            ? error.message
-            : "Failed to retrieve assets.",
-        error: error.message,
+        message: isQueryError ? error.message : "Failed to retrieve assets.",
+        // Internal error details are only exposed for client mistakes.
+        ...(isQueryError && { error: error.message }),
       });
     }
   });
@@ -765,6 +845,7 @@ const createAssetsRouter = (
 
   router.post("/data", authenticate, upload.any(), async (req, res) => {
     let processedData = null;
+    let assetId = null;
 
     try {
       const requester = requireRequester(req, res);
@@ -812,9 +893,12 @@ const createAssetsRouter = (
         assetData = {};
       }
 
-      const assetId = `asset_${randomUUID()}`;
+      assetId = `asset_${randomUUID()}`;
 
       processedData = await processFiles(assetData, req.files || [], assetId);
+
+      // The server decides which business profile this record belongs to.
+      await resolveBusinessProfileId(type, processedData, requester);
 
       const now = new Date().toISOString();
 
@@ -834,8 +918,8 @@ const createAssetsRouter = (
 
       return res.status(201).json(asset);
     } catch (error) {
-      if (processedData) {
-        await deleteCloudinaryFiles(processedData);
+      if (processedData && assetId) {
+        await deleteCloudinaryFiles(processedData, assetId);
       }
 
       if (error.code === 11000) {
@@ -860,6 +944,7 @@ const createAssetsRouter = (
 
   router.patch("/data/:id", authenticate, upload.any(), async (req, res) => {
     let newlyProcessedData = null;
+    let assetId = null;
 
     try {
       const requester = requireRequester(req, res);
@@ -890,18 +975,9 @@ const createAssetsRouter = (
         });
       }
 
-      // Prevent ownership or type changes.
-      if (payload.type !== undefined && payload.type !== asset.type) {
-        return res.status(400).json({
-          error: "Asset type cannot be changed.",
-        });
-      }
-
-      if (payload.ownerId !== undefined && payload.ownerId !== asset.ownerId) {
-        return res.status(400).json({
-          error: "Asset owner cannot be changed.",
-        });
-      }
+      // NOTE: type and ownerId are never taken from the payload on
+      // update. Any values the frontend sends for them are ignored,
+      // so collaborators and admins are no longer rejected.
 
       let assetData = payload.data;
 
@@ -915,7 +991,7 @@ const createAssetsRouter = (
         });
       }
 
-      const assetId = asset.id || req.params.id;
+      assetId = asset.id || req.params.id;
 
       newlyProcessedData = await processFiles(
         assetData,
@@ -923,14 +999,31 @@ const createAssetsRouter = (
         assetId,
       );
 
-      const access =
-        asset.type === "user_profile"
-          ? requester.email
-            ? [{ email: requester.email, role: "owner" }]
-            : []
-          : payload.access !== undefined
-            ? normalizeAccess(payload.access)
-            : asset.access || [];
+      // `data` is replaced as a whole, so keep server-managed keys
+      // that the form does not send.
+      if (
+        newlyProcessedData.businessProfileId === undefined &&
+        asset.data?.businessProfileId !== undefined
+      ) {
+        newlyProcessedData.businessProfileId = asset.data.businessProfileId;
+      }
+
+      // Only the owner / super admin can change sharing.
+      // For everyone else the existing access list is kept.
+      let access;
+
+      if (asset.type === "user_profile") {
+        access = requester.email
+          ? [{ email: requester.email, role: "owner" }]
+          : [];
+      } else if (
+        payload.access !== undefined &&
+        canManageAccess(asset, requester)
+      ) {
+        access = normalizeAccess(payload.access);
+      } else {
+        access = asset.access || [];
+      }
 
       const updatedAssetFields = {
         businessType:
@@ -951,8 +1044,9 @@ const createAssetsRouter = (
 
       const updatedAsset = await assetsCollection.findOne(query);
 
-      // Delete old files only after successful DB update.
-      const oldFiles = getCloudinaryFiles(asset.data);
+      // Delete old files only after successful DB update,
+      // and only files that belong to this asset's folder.
+      const oldFiles = getAssetCloudinaryFiles(asset.data, assetId);
 
       const newFiles = getCloudinaryFiles(newlyProcessedData);
 
@@ -969,7 +1063,7 @@ const createAssetsRouter = (
       return res.json(updatedAsset);
     } catch (error) {
       // Clean up newly uploaded files if the update failed.
-      if (newlyProcessedData) {
+      if (newlyProcessedData && assetId) {
         try {
           const existingAsset = await assetsCollection.findOne(
             buildIdQuery(req.params.id),
@@ -981,7 +1075,10 @@ const createAssetsRouter = (
             ),
           );
 
-          const uploadedFiles = getCloudinaryFiles(newlyProcessedData);
+          const uploadedFiles = getAssetCloudinaryFiles(
+            newlyProcessedData,
+            assetId,
+          );
 
           await Promise.all(
             uploadedFiles
@@ -1031,7 +1128,7 @@ const createAssetsRouter = (
 
       await assetsCollection.deleteOne(query);
 
-      await deleteCloudinaryFiles(asset.data);
+      await deleteCloudinaryFiles(asset.data, asset.id || req.params.id);
 
       return res.json({
         success: true,
